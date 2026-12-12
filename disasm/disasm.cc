@@ -514,10 +514,11 @@ struct : public arg_t {
     int newType = (insn.bits() & 0x80000000) ? insn.v_zimm10() : insn.v_zimm11();
     // if bit 31 is set, this is vsetivli and there is a 10-bit vtype, else this is vsetvli and there is an 11-bit vtype
     // If the provided vtype has reserved bits, display the hex version of the vtype instead
-    if ((newType >> 8) != 0) {
+    if ((newType >> 9) != 0) {
       s << "0x" << std::hex << newType;
     } else {
-      s << "e" << sew;
+      // vtype.altfmt selects the alternate format, e.g. e8alt
+      s << "e" << sew << ((newType >> 8) ? "alt" : "");
       if(insn.v_frac_lmul()) {
         std::string lmul_str = "";
         switch(lmul){
@@ -761,6 +762,18 @@ static void NOINLINE add_xlr_insn(disassembler_t* d, const char* name, uint32_t 
   d->add_insn(new disasm_insn_t(name, match, mask, {&xrd, &base_only_address}));
 }
 
+static void NOINLINE add_xlr_aqrl_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
+{
+  const char *suffix[] = {"", ".rl", ".aq", ".aqrl"};
+  char new_name[128];
+  uint32_t new_mask = mask | (0x3 << 25);
+
+  for (uint32_t idx = 0; idx < sizeof(suffix) / sizeof(suffix[0]); ++idx) {
+    snprintf(new_name, sizeof(new_name), "%s%s", name, suffix[idx]);
+    d->add_insn(new disasm_insn_t(new_name, match | (idx << 25), new_mask, {&xrd, &base_only_address}));
+  }
+}
+
 static void NOINLINE add_zilx_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
 {
   // Zilx assembly syntax: mnemonic rd, (rs2), rs1  (rs2 is base, rs1 is index)
@@ -793,6 +806,27 @@ static void NOINLINE add_frtype_insn(disassembler_t* d, const char* name, uint32
   d->add_insn(new disasm_insn_t(name, match, mask, {&frd, &frs1, &frs2}));
 }
 
+static void NOINLINE add_fr1type_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask);
+static void NOINLINE add_fr3type_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask);
+
+static void NOINLINE add_f_or_x_rtype_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask, bool x)
+{
+  if (x) add_rtype_insn(d, name, match, mask);
+  else add_frtype_insn(d, name, match, mask);
+}
+
+static void NOINLINE add_f_or_x_r1type_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask, bool x)
+{
+  if (x) add_r1type_insn(d, name, match, mask);
+  else add_fr1type_insn(d, name, match, mask);
+}
+
+static void NOINLINE add_f_or_x_r3type_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask, bool x)
+{
+  if (x) add_r3type_insn(d, name, match, mask);
+  else add_fr3type_insn(d, name, match, mask);
+}
+
 static void NOINLINE add_fr1type_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
 {
   d->add_insn(new disasm_insn_t(name, match, mask, {&frd, &frs1}));
@@ -808,9 +842,21 @@ static void NOINLINE add_fxtype_insn(disassembler_t* d, const char* name, uint32
   d->add_insn(new disasm_insn_t(name, match, mask, {&xrd, &frs1}));
 }
 
+static void NOINLINE add_f_or_x_fxtype_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask, bool x)
+{
+  if (x) add_r1type_insn(d, name, match, mask);
+  else add_fxtype_insn(d, name, match, mask);
+}
+
 static void NOINLINE add_xftype_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
 {
   d->add_insn(new disasm_insn_t(name, match, mask, {&frd, &xrs1}));
+}
+
+static void NOINLINE add_f_or_x_xftype_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask, bool x)
+{
+  if (x) add_r1type_insn(d, name, match, mask);
+  else add_xftype_insn(d, name, match, mask);
 }
 
 static void NOINLINE add_xf2type_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
@@ -823,6 +869,12 @@ static void NOINLINE add_fx2type_insn(disassembler_t* d, const char* name, uint3
   d->add_insn(new disasm_insn_t(name, match, mask, {&xrd, &frs1, &frs2}));
 }
 
+static void NOINLINE add_f_or_x_fx2type_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask, bool x)
+{
+  if (x) add_rtype_insn(d, name, match, mask);
+  else add_fx2type_insn(d, name, match, mask);
+}
+
 static void NOINLINE add_fxrtype_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
 {
   d->add_insn(new disasm_insn_t(name, match, mask, {&xrd, &frs1, &rm}));
@@ -830,7 +882,7 @@ static void NOINLINE add_fxrtype_insn(disassembler_t* d, const char* name, uint3
 
 static void NOINLINE add_flitype_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
 {
-  d->add_insn(new disasm_insn_t(name, match, mask, {&xrd, &fli_imm}));
+  d->add_insn(new disasm_insn_t(name, match, mask, {&frd, &fli_imm}));
 }
 
 static void NOINLINE add_sfence_insn(disassembler_t* d, const char* name, uint32_t match, uint32_t mask)
@@ -996,18 +1048,19 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
   #define DEFINE_XSTORE(code) add_xstore_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_XAMO(code) add_xamo_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_XLOAD_BASE(code) add_xlr_insn(this, #code, match_##code, mask_##code);
+  #define DEFINE_LR_AQRL(code) add_xlr_aqrl_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_XSTORE_BASE(code) add_xst_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_ZILX(code) add_zilx_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_FLOAD(code) add_fload_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_FSTORE(code) add_fstore_insn(this, #code, match_##code, mask_##code);
-  #define DEFINE_FRTYPE(code) add_frtype_insn(this, #code, match_##code, mask_##code);
-  #define DEFINE_FR1TYPE(code) add_fr1type_insn(this, #code, match_##code, mask_##code);
-  #define DEFINE_FR3TYPE(code) add_fr3type_insn(this, #code, match_##code, mask_##code);
-  #define DEFINE_FXTYPE(code) add_fxtype_insn(this, #code, match_##code, mask_##code);
-  #define DEFINE_FX2TYPE(code) add_fx2type_insn(this, #code, match_##code, mask_##code);
+  #define DEFINE_FRTYPE(code) add_f_or_x_rtype_insn(this, #code, match_##code, mask_##code, ext_enabled_strict(EXT_ZFINX));
+  #define DEFINE_FR1TYPE(code) add_f_or_x_r1type_insn(this, #code, match_##code, mask_##code, ext_enabled_strict(EXT_ZFINX));
+  #define DEFINE_FR3TYPE(code) add_f_or_x_r3type_insn(this, #code, match_##code, mask_##code, ext_enabled_strict(EXT_ZFINX));
+  #define DEFINE_FXTYPE(code) add_f_or_x_fxtype_insn(this, #code, match_##code, mask_##code, ext_enabled_strict(EXT_ZFINX));
+  #define DEFINE_FX2TYPE(code) add_f_or_x_fx2type_insn(this, #code, match_##code, mask_##code, ext_enabled_strict(EXT_ZFINX));
   #define DEFINE_FXRTYPE(code) add_fxrtype_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_FLITYPE(code) add_flitype_insn(this, #code, match_##code, mask_##code);
-  #define DEFINE_XFTYPE(code) add_xftype_insn(this, #code, match_##code, mask_##code);
+  #define DEFINE_XFTYPE(code) add_f_or_x_xftype_insn(this, #code, match_##code, mask_##code, ext_enabled_strict(EXT_ZFINX));
   #define DEFINE_XF2TYPE(code) add_xf2type_insn(this, #code, match_##code, mask_##code);
   #define DEFINE_SFENCE_TYPE(code) add_sfence_insn(this, #code, match_##code, mask_##code);
 
@@ -1064,11 +1117,11 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
   }
 
   if (ext_enabled(EXT_ZALRSC)) {
-    DEFINE_XLOAD_BASE(lr_w)
+    DEFINE_LR_AQRL(lr_w)
     DEFINE_XAMO(sc_w)
 
     if (xlen_eq(64)) {
-      DEFINE_XLOAD_BASE(lr_d)
+      DEFINE_LR_AQRL(lr_d)
       DEFINE_XAMO(sc_d)
     }
   }
@@ -1224,6 +1277,8 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
   DEFINE_NOARG(ebreak);
   DEFINE_NOARG(mret);
   DEFINE_NOARG(dret);
+  if (ext_enabled(EXT_SMRNMI))
+    DEFINE_NOARG(mnret);
   DEFINE_NOARG(wfi);
   add_insn(new disasm_insn_t("fence", match_fence, mask_fence, {&iorw}));
   DEFINE_NOARG(fence_i);
@@ -1296,7 +1351,6 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_RTYPE(xnor);
     DEFINE_R1TYPE(sext_b);
     DEFINE_R1TYPE(sext_h);
-    DEFINE_R1TYPE(rev8);
     DEFINE_R1TYPE(orc_b);
     add_insn(new disasm_insn_t("zext.h", (isa->get_max_xlen() == 32 ? match_pack : match_packw), mask_pack | mask_rs2, {&xrd, &xrs1}));
     if (xlen_eq(64)) {
@@ -1328,12 +1382,27 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
 
   if (ext_enabled(EXT_ZBKB)) {
     DEFINE_R1TYPE(brev8);
-    DEFINE_R1TYPE(rev8);
     DEFINE_RTYPE(pack);
     DEFINE_RTYPE(packh);
     if (xlen_eq(64)) {
       DEFINE_RTYPE(packw);
     }
+    if (xlen_eq(32)) {
+      DEFINE_R1TYPE(zip);
+      DEFINE_R1TYPE(unzip);
+    }
+  }
+
+  if (ext_enabled(EXT_ZBB) || ext_enabled(EXT_ZBKB)) {
+    if (xlen_eq(64))
+      DEFINE_R1TYPE(rev8);
+    if (xlen_eq(32))
+      add_insn(new disasm_insn_t("rev8", match_rev8_rv32, mask_rev8_rv32, {&xrd, &xrs1}));
+  }
+
+  if (ext_enabled(EXT_ZBKX)) {
+    DEFINE_RTYPE(xperm4);
+    DEFINE_RTYPE(xperm8);
   }
 
   if (ext_enabled(EXT_SVINVAL)) {
@@ -1367,7 +1436,6 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_FRTYPE(fsgnjn_s);
     DEFINE_FRTYPE(fsgnjx_s);
     DEFINE_FR1TYPE(fcvt_s_d);
-    DEFINE_FR1TYPE(fcvt_s_q);
     DEFINE_XFTYPE(fcvt_s_w);
     DEFINE_XFTYPE(fcvt_s_wu);
     DEFINE_XFTYPE(fcvt_s_wu);
@@ -1412,7 +1480,6 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_FRTYPE(fsgnjn_d);
     DEFINE_FRTYPE(fsgnjx_d);
     DEFINE_FR1TYPE(fcvt_d_s);
-    DEFINE_FR1TYPE(fcvt_d_q);
     DEFINE_XFTYPE(fcvt_d_w);
     DEFINE_XFTYPE(fcvt_d_wu);
     DEFINE_XFTYPE(fcvt_d_wu);
@@ -1545,10 +1612,12 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
   if (ext_enabled(EXT_ZFHMIN)) {
     DEFINE_FR1TYPE(fcvt_h_s);
     DEFINE_FR1TYPE(fcvt_h_d);
-    DEFINE_FR1TYPE(fcvt_h_q);
+    if (ext_enabled('Q'))
+      DEFINE_FR1TYPE(fcvt_h_q);
     DEFINE_FR1TYPE(fcvt_s_h);
     DEFINE_FR1TYPE(fcvt_d_h);
-    DEFINE_FR1TYPE(fcvt_q_h);
+    if (ext_enabled('Q'))
+      DEFINE_FR1TYPE(fcvt_q_h);
   }
 
   if (ext_enabled(EXT_INTERNAL_ZFH_MOVE)) {
@@ -1589,6 +1658,8 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_FRTYPE(fsgnj_q);
     DEFINE_FRTYPE(fsgnjn_q);
     DEFINE_FRTYPE(fsgnjx_q);
+    DEFINE_FR1TYPE(fcvt_s_q);
+    DEFINE_FR1TYPE(fcvt_d_q);
     DEFINE_FR1TYPE(fcvt_q_s);
     DEFINE_FR1TYPE(fcvt_q_d);
     DEFINE_XFTYPE(fcvt_q_l);
@@ -1618,8 +1689,10 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_XLOAD_BASE(hlv_h)
     DEFINE_XLOAD_BASE(hlv_hu)
     DEFINE_XLOAD_BASE(hlv_w)
-    DEFINE_XLOAD_BASE(hlv_wu)
-    DEFINE_XLOAD_BASE(hlv_d)
+    if (xlen_eq(64)) {
+        DEFINE_XLOAD_BASE(hlv_wu)
+        DEFINE_XLOAD_BASE(hlv_d)
+    }
 
     DEFINE_XLOAD_BASE(hlvx_hu)
     DEFINE_XLOAD_BASE(hlvx_wu)
@@ -1627,7 +1700,9 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_XSTORE_BASE(hsv_b)
     DEFINE_XSTORE_BASE(hsv_h)
     DEFINE_XSTORE_BASE(hsv_w)
-    DEFINE_XSTORE_BASE(hsv_d)
+    if (xlen_eq(64)) {
+        DEFINE_XSTORE_BASE(hsv_d)
+    }
 
     DEFINE_SFENCE_TYPE(hfence_gvma);
     DEFINE_SFENCE_TYPE(hfence_vvma);
@@ -1916,17 +1991,17 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DISASM_OPIV_VXI_INSN(vmsne,     1, v);
     DISASM_OPIV_VX__INSN(vmsltu,    0);
     DISASM_OPIV_VX__INSN(vmslt,     1);
-    DISASM_OPIV_VXI_INSN(vmsleu,    0, v);
+    DISASM_OPIV_VXI_INSN(vmsleu,    1, v);
     DISASM_OPIV_VXI_INSN(vmsle,     1, v);
-    DISASM_OPIV__XI_INSN(vmsgtu,    0);
+    DISASM_OPIV__XI_INSN(vmsgtu,    1);
     DISASM_OPIV__XI_INSN(vmsgt,     1);
 
     //0b10_0000
-    DISASM_OPIV_VXI_INSN(vsaddu,    0, v);
+    DISASM_OPIV_VXI_INSN(vsaddu,    1, v);
     DISASM_OPIV_VXI_INSN(vsadd,     1, v);
     DISASM_OPIV_VX__INSN(vssubu,    0);
     DISASM_OPIV_VX__INSN(vssub,     1);
-    DISASM_OPIV_VXI_INSN(vsll,      1, v);
+    DISASM_OPIV_VXI_INSN(vsll,      0, v);
     DISASM_INSN("vmv1r.v", vmv1r_v, 0, {&vd, &vs2});
     DISASM_INSN("vmv2r.v", vmv2r_v, 0, {&vd, &vs2});
     DISASM_INSN("vmv4r.v", vmv4r_v, 0, {&vd, &vs2});
@@ -2201,8 +2276,8 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
   }
 
   if (ext_enabled(EXT_ZVFBFWMA)) {
-    DEFINE_VECTOR_VV(vfwmaccbf16_vv);
-    DEFINE_VECTOR_VF(vfwmaccbf16_vf);
+    DEFINE_VECTOR_MULTIPLYADD_VV(vfwmaccbf16_vv);
+    DEFINE_VECTOR_MULTIPLYADD_VF(vfwmaccbf16_vf);
   }
 
   if (ext_enabled(EXT_ZMMUL)) {
@@ -2392,7 +2467,6 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     DEFINE_VECTOR_VV(vpairo_vv);
   }
 
-  if (ext_enabled(EXT_ZVBB)) {
 #define DEFINE_VECTOR_VIU_ZIMM6(code) \
   add_vector_viu_z6_insn(this, #code, match_##code, mask_##code)
 #define DISASM_VECTOR_VV_VX(name) \
@@ -2407,22 +2481,26 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
   DEFINE_VECTOR_VX(name##_vx); \
   DEFINE_VECTOR_VIU_ZIMM6(name##_vi)
 
+  if (ext_enabled(EXT_ZVKB)) {
     DISASM_VECTOR_VV_VX(vandn);
-    DEFINE_VECTOR_V(vbrev_v);
     DEFINE_VECTOR_V(vbrev8_v);
     DEFINE_VECTOR_V(vrev8_v);
+    DISASM_VECTOR_VV_VX(vrol);
+    DISASM_VECTOR_VV_VX_VIU_ZIMM6(vror);
+  }
+
+  if (ext_enabled(EXT_ZVBB)) {
+    DEFINE_VECTOR_V(vbrev_v);
     DEFINE_VECTOR_V(vclz_v);
     DEFINE_VECTOR_V(vctz_v);
     DEFINE_VECTOR_V(vcpop_v);
-    DISASM_VECTOR_VV_VX(vrol);
-    DISASM_VECTOR_VV_VX_VIU_ZIMM6(vror);
     DISASM_VECTOR_VV_VX_VIU(vwsll);
+  }
 
 #undef DEFINE_VECTOR_VIU_ZIMM6
 #undef DISASM_VECTOR_VV_VX
 #undef DISASM_VECTOR_VV_VX_VIU
 #undef DISASM_VECTOR_VV_VX_VIU_ZIMM6
-    }
 
   if (ext_enabled(EXT_ZVBC)) {
 #define DISASM_VECTOR_VV_VX(name) \
@@ -2615,6 +2693,12 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
     // R1-type instructions (rd, rs1) - unary ops
     DEFINE_R1TYPE(abs);
     DEFINE_R1TYPE(cls);
+    if (xlen_eq(64)) {
+      DEFINE_R1TYPE(rev);
+      DEFINE_R1TYPE(rev16);
+    } else {
+      add_insn(new disasm_insn_t("rev", match_rev_rv32, mask_rev_rv32, {&xrd, &xrs1}));
+    }
 
     // I-type shift instructions (rd, rs1, shamt)
     DISASM_INSN("nclipi", nclipi, 0, {&xrd, &xrs1, &shamtd});

@@ -76,7 +76,7 @@ static void commit_log_print_insn(processor_t *p, reg_t pc, insn_t insn)
   fprintf(log_file, "%1d ", priv);
   commit_log_print_value(log_file, xlen, pc);
   fprintf(log_file, " (");
-  commit_log_print_value(log_file, insn.length() * 8, insn.bits());
+  commit_log_print_value(log_file, p->insn_length(insn.bits()) * 8, insn.bits());
   fprintf(log_file, ")");
   bool show_vec = false;
 
@@ -211,15 +211,19 @@ void processor_t::step(size_t n)
   state.trap_happened = false;
 
   if (!state.debug_mode) {
-    if (halt_request == HR_REGULAR) {
+    // resethaltreq outranks haltreq in the Debug Spec priority table.
+    if (halt_on_reset) {
+      halt_on_reset = false;
+      enter_debug_mode(DCSR_CAUSE_HALT, 0);
+    } else if (halt_request == HR_REGULAR) {
       enter_debug_mode(DCSR_CAUSE_DEBUGINT, 0);
     } else if (halt_request == HR_GROUP) {
       enter_debug_mode(DCSR_CAUSE_GROUP, 0);
-    } else if (halt_on_reset) {
-      halt_on_reset = false;
-      enter_debug_mode(DCSR_CAUSE_HALT, 0);
     }
   }
+
+  if (state.critical_error && !state.debug_mode)
+    return;
 
   while (n > 0) {
     size_t instret = 0;
@@ -238,6 +242,7 @@ void processor_t::step(size_t n)
         switch (npc) { \
           case PC_SERIALIZE_BEFORE: state.serialized = true; goto serialize; \
           case PC_SERIALIZE_AFTER: retire_one(); goto serialize; \
+          case PC_YIELD: retire_one(); n = instret; goto serialize; \
           default: abort(); \
         } \
       } else { \
@@ -248,8 +253,6 @@ void processor_t::step(size_t n)
     try
     {
       take_pending_interrupt();
-
-      check_if_lpad_required();
 
       if (unlikely(slow_path()))
       {
@@ -272,34 +275,28 @@ void processor_t::step(size_t n)
             auto match = TM.detect_icount_match();
             if (match.has_value()) {
               assert(match->timing == triggers::TIMING_BEFORE);
-              throw triggers::matched_t((triggers::operation_t)0, 0, match->action, state.v);
+              throw triggers::matched_t((triggers::operation_t)0, 0, match->action, false);
             }
           }
 
           if (unlikely(is_waiting_for_interrupt()))
             return;
 
-          insn_fetch_t fetch = mmu->load_insn(state.pc);
+          // A completed single step and a pending icount trigger come before
+          // the landing-pad check of the next instruction
+          check_if_lpad_required();
+
+          insn_fetch_t fetch = mmu->access_icache(state.pc)->data;
           if (debug && !state.serialized)
             disasm(fetch.insn);
           auto new_pc = execute_insn_logged(this, state.pc, fetch);
           advance_pc(new_pc);
-
-          // Resume from debug mode in critical error
-          if (state.critical_error && !state.debug_mode) {
-            if (state.dcsr->read() & DCSR_CETRIG) {
-              enter_debug_mode(DCSR_CAUSE_EXTCAUSE, DCSR_EXTCAUSE_CRITERR);
-            } else {
-              // Handling of critical error is implementation defined
-              // For now just enter debug mode
-              enter_debug_mode(DCSR_CAUSE_HALT, 0);
-            }
-          }
         }
       }
       else while (instret < n)
       {
         // Main simulation loop, fast path.
+        check_if_lpad_required();
         for (auto ic_entry = _mmu->access_icache(state.pc); instret < n; instret++) {
           auto fetch = ic_entry->data;
           ic_entry = ic_entry->next;
@@ -321,24 +318,16 @@ void processor_t::step(size_t n)
       take_trap(t, state.pc);
       n = instret;
 
-      // If critical error then enter debug mode critical error trigger enabled
-      if (state.critical_error && !state.debug_mode) {
-        if (state.dcsr->read() & DCSR_CETRIG) {
-          enter_debug_mode(DCSR_CAUSE_EXTCAUSE, DCSR_EXTCAUSE_CRITERR);
-        } else {
-          // Handling of critical error is implementation defined
-          // For now just enter debug mode
-          enter_debug_mode(DCSR_CAUSE_HALT, 0);
-        }
-      }
       // Trigger action takes priority over single step
-      auto match = TM.detect_trap_match(t);
-      if (match.has_value())
-        take_trigger_action(match->action, 0, state.pc, 0);
-      else if (unlikely(state.single_step == state.STEP_STEPPED)) {
-        state.single_step = state.STEP_NONE;
-        if (!state.debug_mode)
-          enter_debug_mode(DCSR_CAUSE_STEP, 0);
+      if (!state.critical_error) {
+        auto match = TM.detect_trap_match(t);
+        if (match.has_value())
+          take_trigger_action(match->action, 0, state.pc, 0);
+        else if (unlikely(state.single_step == state.STEP_STEPPED)) {
+          state.single_step = state.STEP_NONE;
+          if (!state.debug_mode)
+            enter_debug_mode(DCSR_CAUSE_STEP, 0);
+        }
       }
     }
     catch (triggers::matched_t& t)
@@ -355,6 +344,11 @@ void processor_t::step(size_t n)
     }
 
 serialize:
+    if (state.critical_error && !state.debug_mode) {
+      enter_critical_error_state();
+      n = instret;
+    }
+
     state.minstret->bump((mcountinhibit & MCOUNTINHIBIT_IR) ? 0 : instret);
 
     // Model a hart whose CPI is 1.

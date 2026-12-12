@@ -12,6 +12,24 @@
 
 #include <cassert>
 
+static reg_t compute_reservation_set_mask(const processor_t *proc) {
+  reg_t reservation_size = 1;
+  // explicit extensions overwrite the argument
+  if (proc) {
+    // EXT_ZA4RS..EXT_ZA512RS are consecutive in the isa_parser.h, that means
+    // EXT_ZA4RS + i is Za(2^(i+2))rs. If several are enabled, the smallest
+    // (most restrictive) one wins.
+    static_assert(EXT_ZA512RS - EXT_ZA4RS == 7, "ZaNrs extensions must be consecutive");
+    for (unsigned i = 0; i <= EXT_ZA512RS - EXT_ZA4RS; i++) {
+      if (proc->extension_enabled(isa_extension_t(EXT_ZA4RS + i))) {
+        reservation_size = reg_t(1) << (i + 2);
+        break;
+      }
+    }
+  }
+  return ~(reservation_size - (reg_t)1);
+}
+
 mmu_t::mmu_t(simif_t* sim, endianness_t endianness, processor_t* proc, reg_t cache_blocksz)
  : sim(sim), proc(proc), blocksz(cache_blocksz),
 #ifdef RISCV_ENABLE_DUAL_ENDIAN
@@ -26,6 +44,8 @@ mmu_t::mmu_t(simif_t* sim, endianness_t endianness, processor_t* proc, reg_t cac
 #endif
   flush_tlb();
   yield_load_reservation();
+
+  load_reservation_set_mask = compute_reservation_set_mask(proc);
 }
 
 mmu_t::~mmu_t()
@@ -43,7 +63,6 @@ void mmu_t::flush_tlb()
   memset(tlb_insn, -1, sizeof(tlb_insn));
   memset(tlb_load, -1, sizeof(tlb_load));
   memset(tlb_store, -1, sizeof(tlb_store));
-  memset(pte_cache, -1, sizeof(pte_cache));
 
   flush_icache();
 }
@@ -193,7 +212,8 @@ void mmu_t::check_triggers(triggers::operation_t operation,
   check_triggers(operation, addr, virt, access_len, std::nullopt);
 }
 
-void mmu_t::check_triggers(triggers::operation_t operation, reg_t address, bool virt, std::size_t size, std::optional<reg_t> data)
+void mmu_t::check_triggers(triggers::operation_t operation, reg_t address, bool virt,
+  std::size_t size, std::optional<reg_t> data)
 {
   if (matched_trigger || !proc)
     return;
@@ -204,14 +224,14 @@ void mmu_t::check_triggers(triggers::operation_t operation, reg_t address, bool 
 
   switch (match->timing) {
     case triggers::TIMING_BEFORE:
-      throw triggers::matched_t(operation, address, match->action, virt);
+      throw triggers::matched_t(operation, match->breakpoint_tval, match->action, virt);
 
     case triggers::TIMING_AFTER:
       // We want to take this exception on the next instruction.  We check
       // whether to do so outside of the main simulation loop, which we can
       // force by flushing the I$.
       flush_icache();
-      matched_trigger = triggers::matched_t(operation, address, match->action, virt);
+      matched_trigger = triggers::matched_t(operation, match->breakpoint_tval, match->action, virt);
   }
 }
 
@@ -220,18 +240,16 @@ inline void mmu_t::perform_intrapage_load(reg_t vaddr, uintptr_t host_addr, reg_
   if (host_addr) {
     memcpy(bytes, (char*)host_addr, len);
   } else if (!mmio_load(paddr, len, bytes)) {
-    auto access_info = generate_access_info(vaddr, LOAD, xlate_flags);
-    if (access_info.flags.ss_access)
-      throw trap_store_access_fault(access_info.effective_virt, access_info.transformed_vaddr, 0, 0);
-    else
-      throw trap_load_access_fault(access_info.effective_virt, access_info.transformed_vaddr, 0, 0);
+    auto trap_type = xlate_flags.ss_access ? STORE : LOAD;
+    auto access_info = generate_access_info(vaddr, trap_type, xlate_flags);
+    throw_access_exception(access_info.effective_virt, access_info.transformed_vaddr, trap_type);
   }
 
   if (tracer.interested_in_range(paddr, paddr + len, LOAD))
     tracer.trace(paddr, len, LOAD);
 }
 
-void mmu_t::load_slow_path_intrapage(reg_t len, uint8_t* bytes, mem_access_info_t access_info)
+void mmu_t::load_slow_path_intrapage(reg_t len, uint8_t* bytes, mem_access_info_t access_info, bool actually_load)
 {
   reg_t vaddr = access_info.vaddr;
   auto [tlb_hit, host_addr, paddr] = access_tlb(tlb_load, vaddr, TLB_FLAGS);
@@ -248,10 +266,12 @@ void mmu_t::load_slow_path_intrapage(reg_t len, uint8_t* bytes, mem_access_info_
     throw trap_load_access_fault(access_info.effective_virt, access_info.transformed_vaddr, 0, 0);
   }
 
-  perform_intrapage_load(vaddr, host_addr, paddr, len, bytes, access_info.flags);
+  if (actually_load) {
+    perform_intrapage_load(vaddr, host_addr, paddr, len, bytes, access_info.flags);
 
-  if (access_info.flags.lr) {
-    load_reservation_address = paddr;
+    if (access_info.flags.lr) {
+      load_reservation_address = paddr;
+    }
   }
 }
 
@@ -278,24 +298,25 @@ void mmu_t::load_slow_path(reg_t original_addr, std::size_t len,
     check_triggers(triggers::OPERATION_LOAD,
       transformed_addr, access_info.effective_virt, len);
 
+  const auto trap_type = xlate_flags.ss_access ? STORE : LOAD;
   if (access_info.flags.access_fault)
-    throw trap_load_access_fault(access_info.effective_virt, transformed_addr, 0, 0);
+    throw_access_exception(access_info.effective_virt, transformed_addr, trap_type);
 
   if ((transformed_addr & (len - 1)) == 0) {
-    load_slow_path_intrapage(len, bytes, access_info);
+    load_slow_path_intrapage(len, bytes, access_info, true);
   } else {
     if (!is_misaligned_enabled())
       throw trap_load_address_misaligned(access_info.effective_virt, transformed_addr, 0, 0);
 
-    if (access_info.flags.require_alignment)
-      throw trap_load_access_fault(access_info.effective_virt, transformed_addr, 0, 0);
-
     reg_t len_page0 = std::min<reg_t>(len, PGSIZE - transformed_addr % PGSIZE);
-    load_slow_path_intrapage(len_page0, bytes, access_info);
+    load_slow_path_intrapage(len_page0, bytes, access_info, !access_info.flags.require_alignment);
     if (len_page0 != len) {
       auto tail_access_info = generate_access_info(original_addr + len_page0, LOAD, access_info.flags);
-      load_slow_path_intrapage(len - len_page0, bytes + len_page0, tail_access_info);
+      load_slow_path_intrapage(len - len_page0, bytes + len_page0, tail_access_info, !access_info.flags.require_alignment);
     }
+
+    if (access_info.flags.require_alignment)
+      throw_access_exception(access_info.effective_virt, transformed_addr, trap_type);
   }
 
   if (!proc)
@@ -385,7 +406,7 @@ void mmu_t::store_slow_path(reg_t original_addr, std::size_t len,
       throw trap_store_address_misaligned(access_info.effective_virt, transformed_addr, 0, 0);
 
     if (access_info.flags.require_alignment)
-      throw trap_store_access_fault(access_info.effective_virt, transformed_addr, 0, 0);
+      actually_store = false;
 
     reg_t len_page0 = std::min<reg_t>(len, PGSIZE - transformed_addr % PGSIZE);
     store_slow_path_intrapage(len_page0, bytes, access_info, actually_store);
@@ -393,6 +414,9 @@ void mmu_t::store_slow_path(reg_t original_addr, std::size_t len,
       auto tail_access_info = generate_access_info(original_addr + len_page0, STORE, access_info.flags);
       store_slow_path_intrapage(len - len_page0, bytes + len_page0, tail_access_info, actually_store);
     }
+
+    if (access_info.flags.require_alignment)
+      throw trap_store_access_fault(access_info.effective_virt, transformed_addr, 0, 0);
   } else {
     store_slow_path_intrapage(len, bytes, access_info, actually_store);
   }
@@ -556,27 +580,30 @@ reg_t mmu_t::pmp_homogeneous(reg_t addr, reg_t len)
   return true;
 }
 
-reg_t mmu_t::s2xlate(reg_t gva, reg_t gpa, access_type type, access_type trap_type, bool virt, bool hlvx, bool is_for_vs_pt_addr)
+std::tuple<reg_t, reg_t> mmu_t::s2xlate(mem_access_info_t access_info, reg_t gpa, access_type type, access_type trap_type, bool is_for_vs_pt_addr)
 {
+  const reg_t gva = access_info.transformed_vaddr;
+  const bool virt = access_info.effective_virt;
+  const bool hlvx = access_info.flags.hlvx && !is_for_vs_pt_addr;
+  const bool ss_access = access_info.flags.ss_access && !is_for_vs_pt_addr;
+
   if (!virt)
-    return gpa;
+    return std::make_tuple(gpa, 0);
 
-  vm_info vm = decode_vm_info(proc->get_const_xlen(), true, 0, proc->get_state()->hgatp->read());
+  const vm_info vm = decode_vm_info(proc->get_const_xlen(), true, 0, proc->get_state()->hgatp->read());
   if (vm.levels == 0)
-    return gpa;
+    return std::make_tuple(gpa, 0);
 
-  int maxgpabits = vm.levels * vm.idxbits + vm.widenbits + PGSHIFT;
-  reg_t maxgpa = (1ULL << maxgpabits) - 1;
+  const int maxgpabits = vm.levels * vm.idxbits + vm.widenbits + PGSHIFT;
+  const reg_t maxgpa = (1ULL << maxgpabits) - 1;
 
-  bool mxr = !is_for_vs_pt_addr && (proc->state.sstatus->readvirt(false) & MSTATUS_MXR);
+  const bool mxr = !is_for_vs_pt_addr && (proc->state.sstatus->readvirt(false) & MSTATUS_MXR);
   // tinst is set to 0x3000/0x3020 - for RV64 read/write respectively for
   // VS-stage address translation (for spike HSXLEN == VSXLEN always) else
   // tinst is set to 0x2000/0x2020 - for RV32 read/write respectively for
   // VS-stage address translation else set to 0
-  int tinst = 0;
-  tinst |= (is_for_vs_pt_addr == true) ? 0x2000 : 0;
-  tinst |= ((proc->get_const_xlen() == 64) && (is_for_vs_pt_addr == true)) ? 0x1000 : 0;
-  tinst |= ((type == STORE) && (is_for_vs_pt_addr == true)) ? 0x0020 : 0;
+  const int tinst = !is_for_vs_pt_addr ? 0 :
+    (proc->get_const_xlen() == 64 ? 0x3000 : 0x2000) + (type == STORE ? 0x20 : 0);
 
   reg_t base = vm.ptbase;
   if ((gpa & ~maxgpa) == 0) {
@@ -591,6 +618,7 @@ reg_t mmu_t::s2xlate(reg_t gva, reg_t gpa, access_type type, access_type trap_ty
       reg_t ppn = (pte & ~reg_t(PTE_ATTR)) >> PTE_PPN_SHIFT;
       bool pbmte = proc->get_state()->menvcfg->read() & MENVCFG_PBMTE;
       bool hade = proc->get_state()->menvcfg->read() & MENVCFG_ADUE;
+      auto pte_pbmt = get_field(pte, PTE_PBMT);
       int napot_bits = ((pte & PTE_N) ? (ctz(ppn) + 1) : 0);
 
       if (pte & PTE_RSVD) {
@@ -599,9 +627,9 @@ reg_t mmu_t::s2xlate(reg_t gva, reg_t gpa, access_type type, access_type trap_ty
         break;
       } else if (!proc->extension_enabled(EXT_SVNAPOT) && (pte & PTE_N)) {
         break;
-      } else if (!pbmte && (pte & PTE_PBMT)) {
+      } else if (!pbmte && pte_pbmt) {
         break;
-      } else if ((pte & PTE_PBMT) == PTE_PBMT) {
+      } else if (pte_pbmt == PBMT_RES) {
         break;
       } else if (PTE_TABLE(pte)) { // next level of page table
         if (pte & (PTE_D | PTE_A | PTE_U | PTE_N | PTE_PBMT))
@@ -613,9 +641,9 @@ reg_t mmu_t::s2xlate(reg_t gva, reg_t gpa, access_type type, access_type trap_ty
         break;
       } else if (!(pte & PTE_U)) {
         break;
-      } else if (type == FETCH || hlvx ? !(pte & PTE_X) :
-                 type == LOAD          ? !(pte & PTE_R) && !(mxr && (pte & PTE_X)) :
-                                         !((pte & PTE_R) && (pte & PTE_W))) {
+      } else if (type == FETCH || hlvx      ? !(pte & PTE_X) :
+                 type == LOAD && !ss_access ? !(pte & PTE_R) && !(mxr && (pte & PTE_X)) :
+                                              !((pte & PTE_R) && (pte & PTE_W))) {
         break;
       } else if ((ppn & ((reg_t(1) << ptshift) - 1)) != 0) {
         break;
@@ -625,7 +653,8 @@ reg_t mmu_t::s2xlate(reg_t gva, reg_t gpa, access_type type, access_type trap_ty
         if ((pte & ad) != ad) {
           if (hade) {
             // set accessed and possibly dirty bits
-            pte_store(pte_paddr, pte | ad, gva, virt, trap_type, vm.ptesize);
+            pte |= ad;
+            pte_store(pte_paddr, pte, gva, virt, trap_type, vm.ptesize);
           } else {
             // take exception if access or possibly dirty bit is not set.
             break;
@@ -638,7 +667,7 @@ reg_t mmu_t::s2xlate(reg_t gva, reg_t gpa, access_type type, access_type trap_ty
         reg_t page_base = ((ppn & ~((reg_t(1) << napot_bits) - 1))
                           | (vpn & ((reg_t(1) << napot_bits) - 1))
                           | (vpn & ((reg_t(1) << ptshift) - 1))) << PGSHIFT;
-        return page_base | (gpa & page_mask);
+        return std::make_tuple(page_base | (gpa & page_mask), pte);
       }
     }
   }
@@ -682,55 +711,55 @@ bool mmu_t::svukte_fault(reg_t addr, mem_access_info_t access_info)
 
 reg_t mmu_t::walk(mem_access_info_t access_info)
 {
-  access_type type = access_info.type;
-  reg_t addr = access_info.transformed_vaddr;
-  bool virt = access_info.effective_virt;
-  bool hlvx = access_info.flags.hlvx;
-  reg_t mode = access_info.effective_priv;
-  reg_t page_mask = (reg_t(1) << PGSHIFT) - 1;
-  reg_t satp = proc->get_state()->satp->readvirt(virt);
-  vm_info vm = decode_vm_info(proc->get_const_xlen(), false, mode, satp);
+  const access_type type = access_info.type;
+  const reg_t addr = access_info.transformed_vaddr;
+  const bool virt = access_info.effective_virt;
+  const bool hlvx = access_info.flags.hlvx;
+  const reg_t mode = access_info.effective_priv;
+  const reg_t page_mask = (reg_t(1) << PGSHIFT) - 1;
+  const reg_t satp = proc->get_state()->satp->readvirt(virt);
+  const vm_info vm = decode_vm_info(proc->get_const_xlen(), false, mode, satp);
+  const bool ss_access = access_info.flags.ss_access;
+  const access_type trap_type = ss_access ? STORE : type;
 
-  bool ss_access = access_info.flags.ss_access;
+  if (ss_access && vm.levels == 0)
+    throw trap_store_access_fault(virt, addr, 0, 0);
 
-  if (ss_access) {
-    if (vm.levels == 0)
-      throw trap_store_access_fault(virt, addr, 0, 0);
-    type = STORE;
+  if (vm.levels == 0) {
+    auto [gpa, _] = s2xlate(access_info, addr & ((reg_t(2) << (proc->xlen-1))-1), type, trap_type, false);
+    return gpa & ~page_mask; // zero-extend from xlen
   }
-
-  if (vm.levels == 0)
-    return s2xlate(addr, addr & ((reg_t(2) << (proc->xlen-1))-1), type, type, virt, hlvx, false) & ~page_mask; // zero-extend from xlen
 
   if (svukte_fault(addr, access_info)) {
-    throw_page_fault_exception(virt, addr, type);
+    throw_page_fault_exception(virt, addr, trap_type);
   }
 
-  bool s_mode = mode == PRV_S;
-  bool sum = proc->state.sstatus->readvirt(virt) & MSTATUS_SUM;
-  bool mxr = (proc->state.sstatus->readvirt(false) | proc->state.sstatus->readvirt(virt)) & MSTATUS_MXR;
+  const bool s_mode = mode == PRV_S;
+  const bool sum = proc->state.sstatus->readvirt(virt) & MSTATUS_SUM;
+  const bool mxr = (proc->state.sstatus->readvirt(false) | proc->state.sstatus->readvirt(virt)) & MSTATUS_MXR;
 
   // verify bits xlen-1:va_bits-1 are all equal
-  int va_bits = PGSHIFT + vm.levels * vm.idxbits;
-  reg_t mask = (reg_t(1) << (proc->xlen - (va_bits-1))) - 1;
-  reg_t masked_msbs = (addr >> (va_bits-1)) & mask;
+  const int va_bits = PGSHIFT + vm.levels * vm.idxbits;
+  const reg_t mask = (reg_t(1) << (proc->xlen - (va_bits-1))) - 1;
+  const reg_t masked_msbs = (addr >> (va_bits-1)) & mask;
   if (masked_msbs != 0 && masked_msbs != mask)
-    vm.levels = 0;
+    throw_page_fault_exception(virt, addr, trap_type);
 
   reg_t base = vm.ptbase;
   for (int i = vm.levels - 1; i >= 0; i--) {
-    int ptshift = i * vm.idxbits;
-    reg_t idx = (addr >> (PGSHIFT + ptshift)) & ((1 << vm.idxbits) - 1);
+    const int ptshift = i * vm.idxbits;
+    const reg_t idx = (addr >> (PGSHIFT + ptshift)) & ((1 << vm.idxbits) - 1);
 
     // check that physical address of PTE is legal
-    auto pte_paddr = s2xlate(addr, base + idx * vm.ptesize, LOAD, type, virt, false, true);
-    reg_t pte = pte_load(pte_paddr, addr, virt, type, vm.ptesize);
-    reg_t ppn = (pte & ~reg_t(PTE_ATTR)) >> PTE_PPN_SHIFT;
-    bool pbmte = virt ? (proc->get_state()->henvcfg->read() & HENVCFG_PBMTE) : (proc->get_state()->menvcfg->read() & MENVCFG_PBMTE);
-    bool hade = virt ? (proc->get_state()->henvcfg->read() & HENVCFG_ADUE) : (proc->get_state()->menvcfg->read() & MENVCFG_ADUE);
-    bool sse = virt ? (proc->get_state()->henvcfg->read() & HENVCFG_SSE) : (proc->get_state()->menvcfg->read() & MENVCFG_SSE);
-    bool ss_page = !(pte & PTE_R) && (pte & PTE_W) && !(pte & PTE_X);
-    int napot_bits = ((pte & PTE_N) ? (ctz(ppn) + 1) : 0);
+    const auto [pte_paddr, _] = s2xlate(access_info, base + idx * vm.ptesize, LOAD, trap_type, true);
+    const reg_t pte = pte_load(pte_paddr, addr, virt, trap_type, vm.ptesize);
+    const reg_t ppn = (pte & ~reg_t(PTE_ATTR)) >> PTE_PPN_SHIFT;
+    const bool pbmte = virt ? (proc->get_state()->henvcfg->read() & HENVCFG_PBMTE) : (proc->get_state()->menvcfg->read() & MENVCFG_PBMTE);
+    const bool hade = virt ? (proc->get_state()->henvcfg->read() & HENVCFG_ADUE) : (proc->get_state()->menvcfg->read() & MENVCFG_ADUE);
+    const bool sse = virt ? (proc->get_state()->henvcfg->read() & HENVCFG_SSE) : (proc->get_state()->menvcfg->read() & MENVCFG_SSE);
+    const bool ss_page = !(pte & PTE_R) && (pte & PTE_W) && !(pte & PTE_X);
+    const auto pte_pbmt = get_field(pte, PTE_PBMT);
+    const int napot_bits = ((pte & PTE_N) ? (ctz(ppn) + 1) : 0);
 
     if (pte & PTE_RSVD) {
       break;
@@ -738,9 +767,9 @@ reg_t mmu_t::walk(mem_access_info_t access_info)
         break;
     } else if (!proc->extension_enabled(EXT_SVNAPOT) && (pte & PTE_N)) {
       break;
-    } else if (!pbmte && (pte & PTE_PBMT)) {
+    } else if (!pbmte && pte_pbmt) {
       break;
-    } else if ((pte & PTE_PBMT) == PTE_PBMT) {
+    } else if (pte_pbmt == PBMT_RES) {
       break;
     } else if (PTE_TABLE(pte)) { // next level of page table
       if (pte & (PTE_D | PTE_A | PTE_U | PTE_N | PTE_PBMT))
@@ -767,20 +796,20 @@ reg_t mmu_t::walk(mem_access_info_t access_info)
     } else if ((((pte & PTE_R) && (pte & PTE_W)) || (pte & PTE_X)) && ss_access) {
       // shadow stack access cause store access fault if xwr!=010 and xwr!=001
       throw trap_store_access_fault(virt, addr, 0, 0);
-    } else if (type == FETCH || hlvx ? !(pte & PTE_X) :
-               type == LOAD          ? !(sse && ss_page) && !(pte & PTE_R) && !(mxr && (pte & PTE_X)) :
-                                       !(pte & PTE_W)) {
+    } else if (type == FETCH || hlvx      ? !(pte & PTE_X) :
+               type == LOAD && !ss_access ? !(sse && ss_page) && !(pte & PTE_R) && !(mxr && (pte & PTE_X)) :
+                                            !(pte & PTE_W)) {
       break;
     } else {
-      reg_t ad = PTE_A | ((type == STORE) * PTE_D);
+      const reg_t ad = PTE_A | ((type == STORE) * PTE_D);
 
       if ((pte & ad) != ad) {
         if (hade) {
           // Check for write permission to the first-stage PT in second-stage
           // PTE and set the D bit in the second-stage PTE if needed
-          s2xlate(addr, base + idx * vm.ptesize, STORE, type, virt, false, true);
+          s2xlate(access_info, base + idx * vm.ptesize, STORE, trap_type, true);
           // set accessed and possibly dirty bits.
-          pte_store(pte_paddr, pte | ad, addr, virt, type, vm.ptesize);
+          pte_store(pte_paddr, pte | ad, addr, virt, trap_type, vm.ptesize);
         } else {
           // take exception if access or possibly dirty bit is not set.
           break;
@@ -788,17 +817,23 @@ reg_t mmu_t::walk(mem_access_info_t access_info)
       }
 
       // for superpage or Svnapot NAPOT mappings, make a fake leaf PTE for the TLB's benefit.
-      reg_t vpn = addr >> PGSHIFT;
+      const reg_t vpn = addr >> PGSHIFT;
 
-      reg_t page_base = ((ppn & ~((reg_t(1) << napot_bits) - 1))
-                        | (vpn & ((reg_t(1) << napot_bits) - 1))
-                        | (vpn & ((reg_t(1) << ptshift) - 1))) << PGSHIFT;
-      reg_t phys = page_base | (addr & page_mask);
-      return s2xlate(addr, phys, type, type, virt, hlvx, false) & ~page_mask;
+      const reg_t page_base = ((ppn & ~((reg_t(1) << napot_bits) - 1))
+                            | (vpn & ((reg_t(1) << napot_bits) - 1))
+                            | (vpn & ((reg_t(1) << ptshift) - 1))) << PGSHIFT;
+      const reg_t phys = page_base | (addr & page_mask);
+      const auto [gpa, g_pte] = s2xlate(access_info, phys, type, trap_type, false);
+
+      auto combined_pbmt = pte_pbmt != PBMT_PMA ? pte_pbmt : get_field(g_pte, PTE_PBMT);
+      if (ss_access && combined_pbmt == PBMT_IO)
+        throw trap_store_access_fault(virt, addr, 0, 0);
+
+      return gpa & ~page_mask;
     }
   }
 
-  throw_page_fault_exception(virt, addr, type);
+  throw_page_fault_exception(virt, addr, trap_type);
 }
 
 void mmu_t::register_memtracer(memtracer_t* t)

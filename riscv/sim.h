@@ -18,6 +18,7 @@
 #include <string>
 #include <memory>
 #include <sys/types.h>
+#include <optional>
 
 class mmu_t;
 class remote_bitbang_t;
@@ -35,7 +36,7 @@ public:
         const std::vector<device_factory_sargs_t>& plugin_device_factories,
         const bool dtb_discovery,
         const std::vector<std::string>& args,
-        const debug_module_config_t &dm_config, const char *log_path,
+        const std::optional<debug_module_config_t> &dm_config, const char *log_path,
         bool dtb_enabled, const char *dtb_file,
         bool socket_enabled,
         FILE *cmd_file, // needed for command line option --cmd
@@ -62,7 +63,6 @@ public:
   abstract_interrupt_controller_t* get_intctrl() const {
     if (aplic_s)
       return aplic_s.get();
-    assert(plic.get());
     return plic.get();
   }
   const cfg_t &get_cfg() const override { return *cfg; }
@@ -73,10 +73,12 @@ public:
 
   // Callback for processors to let the simulation know they were reset.
   void proc_reset(unsigned id) override;
+  void proc_critical_error(unsigned id) override;
 
   static const size_t INTERLEAVE = 5000;
   static const size_t INSNS_PER_RTC_TICK = 100; // 10 MHz clock for 1 BIPS core
   static const size_t CPU_HZ = 1000000000; // 1GHz CPU
+  static const int RBB_PARKED_WAIT_MS = 10;
 
   std::shared_ptr<aplic_m_t> aplic_m;
   std::shared_ptr<aplic_s_t> aplic_s;
@@ -124,6 +126,7 @@ private:
   bool mmio_load(reg_t paddr, size_t len, uint8_t* bytes) override;
   bool mmio_store(reg_t paddr, size_t len, const uint8_t* bytes) override;
   void set_rom();
+  void set_pc_to_entry_point();
 
   const char* get_symbol(uint64_t paddr) override;
 
@@ -175,7 +178,7 @@ public:
   // Initialize this after procs, because in debug_module_t::reset() we
   // enumerate processors, which segfaults if procs hasn't been initialized
   // yet.
-  debug_module_t debug_module;
+  std::optional<debug_module_t> debug_module;
 };
 
 extern volatile bool ctrlc_pressed;

@@ -44,7 +44,8 @@ class jtag_dtm_t
     // complete.
     unsigned required_rti_cycles;
     bool _tck, _tms, _tdi, _tdo;
-    uint32_t ir;
+    uint32_t ir; // Active instruction, latched in Update-IR.
+    uint32_t ir_shift;
     const unsigned ir_length = 5;
     uint64_t dr;
     unsigned dr_length;
@@ -56,11 +57,11 @@ class jtag_dtm_t
     const unsigned abits = 7;
     uint32_t dtmcontrol;
     uint64_t dmi;
-    unsigned bypass;
     // Number of Run-Test/Idle cycles needed before we call this access
     // complete.
     unsigned rti_remaining;
-    bool busy_stuck;
+    // Sticky DMI status (dmi.op, read through dtmcs.dmistat) until dmireset.
+    unsigned dmistat;
 
     jtag_state_t _state;
 

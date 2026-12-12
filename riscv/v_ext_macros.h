@@ -4,6 +4,7 @@
 #define _RISCV_V_EXT_MACROS_H
 
 #include "vector_unit.h"
+#include "fp_arith.h"
 #include "zvbdot.h"
 #include <functional>
 
@@ -1627,7 +1628,6 @@ VI_VX_ULOOP({ \
       require(0); \
       break; \
   }; \
-  DEBUG_RVV_FP_VV; \
   VI_VFP_LOOP_END
 
 #define VI_VFP_V_LOOP(BODY16, BODY32, BODY64) \
@@ -1722,11 +1722,20 @@ VI_VX_ULOOP({ \
       break; \
   }; \
 
+#define VFP_UNARY_16(op, vs2) \
+  (P.VU.altfmt ? f16(bf16_##op(bf16(vs2))) : f16_##op(vs2))
+
+#define VFP_FP_OP_16(op, rs1, vs2) \
+  (P.VU.altfmt ? f16(bf16_##op(bf16(rs1), bf16(vs2))) : f16_##op(rs1, vs2))
+
 #define VFP_OP_16(op, rs1, vs2) \
-  (P.VU.altfmt ? bf16_##op(rs1, vs2) : f16_##op(rs1, vs2))
+  (P.VU.altfmt ? bf16_##op(bf16(rs1), bf16(vs2)) : f16_##op(rs1, vs2))
+
+#define VFP_16_TOINT(fmt, vs2, rm, exact) \
+  (P.VU.altfmt ? float_to_int<fmt>(bf16(vs2), rm, exact) : float_to_int<fmt>(vs2, rm, exact))
 
 #define VFP_MULADD_16(rs1, vs2, vd) \
-  (P.VU.altfmt ? bf16_mulAdd(rs1, vs2, vd) : f16_mulAdd(rs1, vs2, vd))
+  (P.VU.altfmt ? f16(bf16_mulAdd(bf16(rs1), bf16(vs2), bf16(vd))) : f16_mulAdd(rs1, vs2, vd))
 
 #define VI_VFP_VF_LOOP(BODY16, BODY32, BODY64) \
   VI_CHECK_SSS(false); \
@@ -1754,7 +1763,6 @@ VI_VX_ULOOP({ \
       require(0); \
       break; \
   }; \
-  DEBUG_RVV_FP_VF; \
   VI_VFP_LOOP_END
 
 #define VI_VFP_VV_LOOP_CMP(BODY16, BODY32, BODY64) \
@@ -1828,10 +1836,8 @@ VI_VX_ULOOP({ \
     case e16: { \
       require_zvfbfa_or_zvfh; \
       float32_t &vd = P.VU.elt<float32_t>(rd_num, i, true); \
-      float32_t vs2 = P.VU.altfmt ? bf16_to_f32(P.VU.elt<bfloat16_t>(rs2_num, i)) \
-                                  :  f16_to_f32(P.VU.elt<float16_t>(rs2_num, i)); \
-      float32_t rs1 = P.VU.altfmt ? bf16_to_f32(FRS1_BF) \
-                                  :  f16_to_f32(FRS1_H); \
+      float32_t vs2 = any_f16_to_f32(P.VU.elt<float16_t>(rs2_num, i), P.VU.altfmt); \
+      float32_t rs1 = any_f16_to_f32(f16(FRS1_BF), P.VU.altfmt); \
       BODY16; \
       set_fp_exceptions; \
       break; \
@@ -1848,7 +1854,6 @@ VI_VX_ULOOP({ \
       require(0); \
       break; \
   }; \
-  DEBUG_RVV_FP_VV; \
   VI_VFP_LOOP_END
 
 #define VI_VFP_BF16_VF_LOOP_WIDE(BODY) \
@@ -1867,7 +1872,6 @@ VI_VX_ULOOP({ \
       require(0); \
       break; \
   }; \
-  DEBUG_RVV_FP_VV; \
   VI_VFP_LOOP_END
 
 #define VI_VFP_VV_LOOP_WIDE(BODY16, BODY32) \
@@ -1878,10 +1882,8 @@ VI_VX_ULOOP({ \
     case e16: { \
       require_zvfbfa; \
       float32_t &vd = P.VU.elt<float32_t>(rd_num, i, true); \
-      float32_t vs2 = P.VU.altfmt ? bf16_to_f32(P.VU.elt<float16_t>(rs2_num, i)) \
-                                  :  f16_to_f32(P.VU.elt<float16_t>(rs2_num, i)); \
-      float32_t vs1 = P.VU.altfmt ? bf16_to_f32(P.VU.elt<float16_t>(rs1_num, i)) \
-                                  :  f16_to_f32(P.VU.elt<float16_t>(rs1_num, i)); \
+      float32_t vs2 = any_f16_to_f32(P.VU.elt<float16_t>(rs2_num, i), P.VU.altfmt); \
+      float32_t vs1 = any_f16_to_f32(P.VU.elt<float16_t>(rs1_num, i), P.VU.altfmt); \
       BODY16; \
       set_fp_exceptions; \
       break; \
@@ -1898,7 +1900,6 @@ VI_VX_ULOOP({ \
       require(0); \
       break; \
   }; \
-  DEBUG_RVV_FP_VV; \
   VI_VFP_LOOP_END
 
 #define VI_VFP_BF16_VV_LOOP_WIDE(BODY) \
@@ -1917,7 +1918,6 @@ VI_VX_ULOOP({ \
       require(0); \
       break; \
   }; \
-  DEBUG_RVV_FP_VV; \
   VI_VFP_LOOP_END
 
 #define VI_VFP_WF_LOOP_WIDE(BODY16, BODY32) \
@@ -1929,8 +1929,7 @@ VI_VX_ULOOP({ \
       require_zvfbfa; \
       float32_t &vd = P.VU.elt<float32_t>(rd_num, i, true); \
       float32_t vs2 = P.VU.elt<float32_t>(rs2_num, i); \
-      float32_t rs1 = P.VU.altfmt ? bf16_to_f32(FRS1_BF) \
-                                  :  f16_to_f32(FRS1_H); \
+      float32_t rs1 = any_f16_to_f32(f16(FRS1_BF), P.VU.altfmt); \
       BODY16; \
       set_fp_exceptions; \
       break; \
@@ -1946,7 +1945,6 @@ VI_VX_ULOOP({ \
     default: \
       require(0); \
   }; \
-  DEBUG_RVV_FP_VV; \
   VI_VFP_LOOP_END
 
 #define VI_VFP_WV_LOOP_WIDE(BODY16, BODY32) \
@@ -1957,8 +1955,7 @@ VI_VX_ULOOP({ \
     case e16: { \
       float32_t &vd = P.VU.elt<float32_t>(rd_num, i, true); \
       float32_t vs2 = P.VU.elt<float32_t>(rs2_num, i); \
-      float32_t vs1 = P.VU.altfmt ? bf16_to_f32(P.VU.elt<bfloat16_t>(rs1_num, i)) \
-                                  :  f16_to_f32(P.VU.elt<float16_t>(rs1_num, i)); \
+      float32_t vs1 = any_f16_to_f32(P.VU.elt<float16_t>(rs1_num, i), P.VU.altfmt); \
       BODY16; \
       set_fp_exceptions; \
       break; \
@@ -1974,7 +1971,6 @@ VI_VX_ULOOP({ \
     default: \
       require(0); \
   }; \
-  DEBUG_RVV_FP_VV; \
   VI_VFP_LOOP_END
 
 #define VI_VFP_LOOP_SCALE_BASE \
@@ -2255,7 +2251,6 @@ c_t generic_dot_product(const std::vector<a_t>& a, const std::vector<b_t>& b, c_
     } \
     auto& acc = P.VU.elt<c_t>(insn.rd(), 0, true); \
     acc = dot(a, b, acc); \
-    set_fp_exceptions; \
   }
 
 #define ZVLDOT_GENERIC_LOOP(a_t, b_t, c_t, macc) \
@@ -2279,7 +2274,6 @@ c_t generic_dot_product(const std::vector<a_t>& a, const std::vector<b_t>& b, c_
       } \
       auto& acc = P.VU.elt<c_t>(insn.rd(), i, true); \
       acc = dot(a, b, acc); \
-      set_fp_exceptions; \
     } \
   }
 
@@ -2345,14 +2339,21 @@ c_t generic_dot_product(const std::vector<a_t>& a, const std::vector<b_t>& b, c_
   const reg_t td = (insn.rd() >> 1) & (16 - 16 / (n_tiles)); \
   require((td & (P.VU.mt_align(P.VU.tew()) - 1)) == 0)
 
-#define ZVT_MN_LOOP(BODY) \
-  const reg_t UNUSED tm = P.VU.tm, tn = P.VU.tn(), tk = P.VU.tk; \
-  const reg_t sew = P.VU.vsew, widen = P.VU.widen; \
-  const reg_t UNUSED tew = sew * widen; \
-  for (size_t m = 0; m < tm; m++) { \
-    for (size_t n = 0; n < tn; n++) { \
-      BODY; \
+#define ZVT_MN_LOOP_INTERNAL(BODY) \
+  { \
+    const reg_t UNUSED tm = P.VU.tm, tn = P.VU.tn(), tk = P.VU.tk; \
+    const reg_t sew = P.VU.vsew, widen = P.VU.widen; \
+    const reg_t UNUSED tew = sew * widen; \
+    for (size_t m = 0; m < tm; m++) { \
+      for (size_t n = 0; n < tn; n++) { \
+        BODY; \
+      } \
     } \
+  }
+
+#define ZVT_MN_LOOP(BODY) \
+  if (P.VU.tk) { \
+    ZVT_MN_LOOP_INTERNAL(BODY); \
   } \
   ZVT_END;
 

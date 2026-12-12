@@ -73,7 +73,10 @@ static void help(int exit_code = 1)
           DEFAULT_KERNEL_BOOTARGS);
   fprintf(stderr, "  --real-time-clint     Increment clint time at real-time rate\n");
   fprintf(stderr, "  --wfi-as-nop          Do not wait on WFI; retain privilege checks\n");
+  fprintf(stderr, "  --no-dm               Don't attach the debug module to the internal bus\n");
   fprintf(stderr, "  --triggers=<n>        Number of supported triggers [default 4]\n");
+  fprintf(stderr, "  --mcontrol6-napot-maskmax=<n>\n");
+  fprintf(stderr, "                        Max programmable NAPOT bits in mcontrol6 tdata2 [default XLEN-1]\n");
   fprintf(stderr, "  --dm-progsize=<words> Progsize for the debug module [default 2]\n");
   fprintf(stderr, "  --dm-datacount=<n>    Number of data registers available for the debug module [default 2]\n");
   fprintf(stderr, "  --dm-sba=<bits>       Debug system bus access supports up to "
@@ -110,7 +113,12 @@ static bool check_file_exists(const char *fileName)
 static std::ifstream::pos_type get_file_size(const char *filename)
 {
   std::ifstream in(filename, std::ios::ate | std::ios::binary);
-  return in.tellg();
+  std::streamoff size = in.tellg();
+  if (size < 0) {
+    fprintf(stderr, "can't determine the size of %s; is it a regular file?\n", filename);
+    exit(1);
+  }
+  return size;
 }
 
 static void read_file_bytes(const char *filename,size_t fileoff,
@@ -320,7 +328,7 @@ static std::vector<size_t> parse_hartids(const char *s)
   return hartids;
 }
 
-int main(int argc, char** argv)
+static int spike_main(int argc, char** argv)
 {
   bool debug = false;
   bool halted = false;
@@ -348,7 +356,8 @@ int main(int argc, char** argv)
   unsigned dmi_rti = 0;
   reg_t blocksz = 64;
   std::optional<unsigned long long> instructions;
-  debug_module_config_t dm_config;
+  std::optional<debug_module_config_t> dm_config = debug_module_config_t();
+  bool dm_enabled = true;
   cfg_arg_t<size_t> nprocs(1);
 
   cfg_t cfg;
@@ -430,6 +439,7 @@ int main(int argc, char** argv)
   parser.option(0, "real-time-clint", 0, [&](const char UNUSED *s){cfg.real_time_clint = true;});
   parser.option(0, "wfi-as-nop", 0, [&](const char UNUSED *s){cfg.wfi_as_nop = true;});
   parser.option(0, "triggers", 1, [&](const char *s){cfg.trigger_count = atoul_safe(s);});
+  parser.option(0, "mcontrol6-napot-maskmax", 1, [&](const char *s){cfg.mcontrol6_napot_maskmax = atoul_nonzero_safe(s);});
   parser.option(0, "extlib", 1, [&](const char *s){
     void *lib = dlopen(s, RTLD_NOW | RTLD_GLOBAL);
     if (lib == NULL) {
@@ -437,30 +447,31 @@ int main(int argc, char** argv)
       exit(-1);
     }
   });
+  parser.option(0, "no-dm", 0, [&](const char UNUSED *s){dm_enabled = false;});
   parser.option(0, "dm-progsize", 1,
-      [&](const char* s){dm_config.progbufsize = atoul_safe(s);});
+      [&](const char* s){dm_config.value().progbufsize = atoul_safe(s);});
   parser.option(0, "dm-datacount", 1,
-      [&](const char* s){dm_config.datacount = atoul_safe(s);});
+      [&](const char* s){dm_config.value().datacount = atoul_safe(s);});
   parser.option(0, "dm-no-impebreak", 0,
-      [&](const char UNUSED *s){dm_config.support_impebreak = false;});
+      [&](const char UNUSED *s){dm_config.value().support_impebreak = false;});
   parser.option(0, "dm-sba", 1,
-      [&](const char* s){dm_config.max_sba_data_width = atoul_safe(s);});
+      [&](const char* s){dm_config.value().max_sba_data_width = atoul_safe(s);});
   parser.option(0, "dm-auth", 0,
-      [&](const char UNUSED *s){dm_config.require_authentication = true;});
+      [&](const char UNUSED *s){dm_config.value().require_authentication = true;});
   parser.option(0, "dmi-rti", 1,
       [&](const char* s){dmi_rti = atoul_safe(s);});
   parser.option(0, "dm-abstract-rti", 1,
-      [&](const char* s){dm_config.abstract_rti = atoul_safe(s);});
+      [&](const char* s){dm_config.value().abstract_rti = atoul_safe(s);});
   parser.option(0, "dm-no-hasel", 0,
-      [&](const char UNUSED *s){dm_config.support_hasel = false;});
+      [&](const char UNUSED *s){dm_config.value().support_hasel = false;});
   parser.option(0, "dm-no-abstract-csr", 0,
-      [&](const char UNUSED *s){dm_config.support_abstract_csr_access = false;});
+      [&](const char UNUSED *s){dm_config.value().support_abstract_csr_access = false;});
   parser.option(0, "dm-no-abstract-fpr", 0,
-      [&](const char UNUSED *s){dm_config.support_abstract_fpr_access = false;});
+      [&](const char UNUSED *s){dm_config.value().support_abstract_fpr_access = false;});
   parser.option(0, "dm-no-halt-groups", 0,
-      [&](const char UNUSED *s){dm_config.support_haltgroups = false;});
+      [&](const char UNUSED *s){dm_config.value().support_haltgroups = false;});
   parser.option(0, "dm-no-abstractauto", 0,
-      [&](const char UNUSED *s){dm_config.support_abstractauto = false;});
+      [&](const char UNUSED *s){dm_config.value().support_abstractauto = false;});
   parser.option(0, "log-commits", 0,
                 [&](const char UNUSED *s){log_commits = true;});
   parser.option(0, "log", 1,
@@ -493,6 +504,14 @@ int main(int argc, char** argv)
   if (!*argv1)
     help();
 
+  if (cfg.mcontrol6_napot_maskmax) {
+    const unsigned max_xlen = isa_parser_t(cfg.isa, cfg.priv).get_max_xlen();
+    if (cfg.mcontrol6_napot_maskmax >= max_xlen) {
+      std::cerr << "--mcontrol6-napot-maskmax must be in [1, " << max_xlen - 1 << "]\n";
+      exit(1);
+    }
+  }
+
   std::vector<std::pair<reg_t, abstract_mem_t*>> mems =
       make_mems(cfg.mem_layout);
 
@@ -504,7 +523,8 @@ int main(int argc, char** argv)
     else
       kernel_offset = 0x400000;
     for (auto& m : mems) {
-      if (kernel_size && (kernel_offset + kernel_size) < m.second->size()) {
+      if (kernel_size && kernel_offset < m.second->size() &&
+          kernel_size < m.second->size() - kernel_offset) {
          read_file_bytes(kernel, 0, m.second, kernel_offset, kernel_size);
          break;
       }
@@ -514,8 +534,9 @@ int main(int argc, char** argv)
   if (initrd && check_file_exists(initrd)) {
     size_t initrd_size = get_file_size(initrd);
     for (auto& m : mems) {
-      if (initrd_size && (initrd_size + 0x1000) < m.second->size()) {
-         reg_t initrd_end = m.first + m.second->size() - 0x1000;
+      if (initrd_size && m.second->size() > PGSIZE &&
+          initrd_size < m.second->size() - PGSIZE) {
+         reg_t initrd_end = m.first + m.second->size() - PGSIZE;
          reg_t initrd_start = initrd_end - initrd_size;
          cfg.initrd_bounds = std::make_pair(initrd_start, initrd_end);
          read_file_bytes(initrd, 0, m.second, initrd_start - m.first, initrd_size);
@@ -551,18 +572,25 @@ int main(int argc, char** argv)
    if (dtb_enabled==false) {    std::cerr << "--dtb-discovery option is not compatible with --disable-dtb"<<std::endl;  exit(1);}
   }
 
+  if (!dm_enabled)
+    dm_config.reset();
 
   sim_t s(&cfg, halted,
       mems, plugin_device_factories, dtb_discovery, htif_args, dm_config, log_path, dtb_enabled, dtb_file,
       socket,
       cmd_file,
       instructions);
-  std::unique_ptr<remote_bitbang_t> remote_bitbang((remote_bitbang_t *) NULL);
-  std::unique_ptr<jtag_dtm_t> jtag_dtm(
-      new jtag_dtm_t(&s.debug_module, dmi_rti));
-  if (use_rbb) {
-    remote_bitbang.reset(new remote_bitbang_t(rbb_port, &(*jtag_dtm)));
-    s.set_remote_bitbang(&(*remote_bitbang));
+
+  std::unique_ptr<jtag_dtm_t> jtag_dtm;
+  std::unique_ptr<remote_bitbang_t> remote_bitbang;
+  if (dm_enabled) {
+    jtag_dtm = std::make_unique<jtag_dtm_t>(
+        &s.debug_module.value(), dmi_rti);
+    if (use_rbb) {
+      remote_bitbang = std::make_unique<remote_bitbang_t>(
+        rbb_port, jtag_dtm.get());
+      s.set_remote_bitbang(remote_bitbang.get());
+    }
   }
 
   if (dump_dts) {
@@ -592,4 +620,14 @@ int main(int argc, char** argv)
     delete mem.second;
 
   return return_code;
+}
+
+int main(int argc, char** argv)
+{
+  try {
+    return spike_main(argc, argv);
+  } catch (const std::exception& e) {
+    fprintf(stderr, "%s: %s\n", argv[0], e.what());
+    return 1;
+  }
 }

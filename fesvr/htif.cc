@@ -94,17 +94,17 @@ htif_t::~htif_t()
 void htif_t::start()
 {
   if (!targs.empty()) {
-    if (targs[0] != "none") {
-      try {
+    try {
+      if (targs[0] != "none") {
         load_program();
-      } catch (const incompat_xlen & err) {
-        fprintf(stderr, "Error: cannot execute %d-bit program on RV%d hart\n", err.actual_xlen, err.expected_xlen);
-        exit(1);
+        reset();
+      } else {
+        auto empty_symbols = std::map<std::string, uint64_t>();
+        load_symbols(empty_symbols);
       }
-      reset();
-    } else {
-      auto empty_symbols = std::map<std::string, uint64_t>();
-      load_symbols(empty_symbols);
+    } catch (const incompat_xlen & err) {
+      fprintf(stderr, "Error: cannot execute %d-bit program on RV%d hart\n", err.actual_xlen, err.expected_xlen);
+      exit(1);
     }
   }
 }
@@ -190,12 +190,14 @@ void htif_t::load_symbols(std::map<std::string, uint64_t>& symbols)
   reg_t nop_entry;
   for (auto &s : symbol_elfs) {
     std::map<std::string, uint64_t> other_symbols = load_elf(s.c_str(), &nop_memif, &nop_entry,
-                                                             expected_xlen);
+                                                             0, expected_xlen);
     symbols.merge(other_symbols);
   }
 
   // detect torture tests so we can print the memory signature at the end
   if (symbols.count("begin_signature") && symbols.count("end_signature")) {
+    if (symbols["end_signature"] < symbols["begin_signature"])
+      throw std::invalid_argument("end_signature is below begin_signature");
     sig_addr = symbols["begin_signature"];
     sig_len = symbols["end_signature"] - sig_addr;
   }
@@ -250,18 +252,24 @@ void htif_t::stop()
 {
   if (!sig_file.empty() && sig_len) // print final torture test signature
   {
-    std::vector<uint8_t> buf(sig_len);
-    mem.read(sig_addr, sig_len, buf.data());
-
     std::ofstream sigs(sig_file);
-    assert(sigs && "can't open signature file!");
+    if (!sigs) {
+      std::cerr << "Can't open signature file " << sig_file << "\n";
+      exit(-1);
+    }
     sigs << std::setfill('0') << std::hex;
 
+    std::vector<uint8_t> buf(line_size);
     for (addr_t i = 0; i < sig_len; i += line_size)
     {
+      try {
+        mem.read(sig_addr + i, std::min<addr_t>(line_size, sig_len - i), buf.data());
+      } catch (mem_trap_t& t) {
+        bad_address("reading the signature", t.get_tval());
+      }
       for (addr_t j = line_size; j > 0; j--)
           if (i+j <= sig_len)
-            sigs << std::setw(2) << (uint16_t)buf[i+j-1];
+            sigs << std::setw(2) << (uint16_t)buf[j-1];
           else
             sigs << std::setw(2) << (uint16_t)0;
       sigs << '\n';
@@ -376,9 +384,14 @@ void htif_t::parse_arguments(int argc, char ** argv)
       case HTIF_LONG_OPTIONS_OPTIND + 4:
         payloads.push_back(optarg);
         break;
-      case HTIF_LONG_OPTIONS_OPTIND + 5:
-        line_size = atoi(optarg);
+      case HTIF_LONG_OPTIONS_OPTIND + 5: {
+        char* end;
+        long val = strtol(optarg, &end, 10);
+        if (end == optarg || *end || val <= 0 || val > INT_MAX)
+          throw std::invalid_argument("--signature-granularity must be a positive integer");
+        line_size = val;
         break;
+      }
       case HTIF_LONG_OPTIONS_OPTIND + 6:
         targs.push_back(optarg);
         break;

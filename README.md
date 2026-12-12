@@ -35,7 +35,7 @@ Spike supports the following RISC-V ISA features:
   - Zmmul integer multiplication extension, v1.0
   - Zicbom, Zicbop, Zicboz cache-block maintenance extensions, v1.0
   - Conformance to both RVWMO and RVTSO (Spike is sequentially consistent)
-  - Machine, Supervisor, and User modes, v1.11
+  - Privileged Architecture v1.13 (Sm1p13 and Ss1p13)
   - Hypervisor extension, v1.0
   - Svnapot extension, v1.0
   - Svpbmt extension, v1.0
@@ -85,6 +85,12 @@ Spike supports the following RISC-V ISA features:
   - Zilx extension, v0.1
   - Zimop extension, v1.0
 
+With Zihpm, mhpmcounter3-31 are writable and count the event selected by the
+event field of their mhpmevent CSR.  Spike implements one event, 1, which
+counts executions of `slt x0, x0, x0`.  This HINT is reserved for custom use, so
+it can instrument code running on Spike, and tests can use it to make a counter
+count and, with Sscofpmf, overflow.
+
 Versioning and APIs
 -------------------
 
@@ -107,7 +113,9 @@ Build Steps
 We assume that the RISCV environment variable is set to the RISC-V tools
 install path.
 
-    $ apt-get install device-tree-compiler libboost-regex-dev libboost-system-dev
+    $ git submodule update --init --recursive
+    $ apt-get install device-tree-compiler
+    $ apt-get install libboost-regex-dev libboost-system-dev
     $ mkdir build
     $ cd build
     $ ../configure --prefix=$RISCV
@@ -117,11 +125,15 @@ install path.
 If your system uses the `yum` package manager, you can substitute
 `yum install dtc` for the first step.
 
+You can skip the second step if you don't need to use the command I/O via socket
+for the interactive debug mode.
+
 Build Steps on OpenBSD
 ----------------------
 
 Install bash, gmake, dtc, and use clang.
 
+    $ git submodule update --init --recursive
     $ pkg_add bash gmake dtc
     $ exec bash
     $ export CC=cc; export CXX=c++

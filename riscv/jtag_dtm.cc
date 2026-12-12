@@ -44,14 +44,15 @@ jtag_dtm_t::jtag_dtm_t(debug_module_t *dm, unsigned required_rti_cycles) :
   _tck(false), _tms(false), _tdi(false), _tdo(false),
   dtmcontrol((abits << DTM_DTMCS_ABITS_OFFSET) | 1),
   dmi(DMI_OP_STATUS_SUCCESS << DTM_DMI_OP_OFFSET),
-  bypass(0),
+  rti_remaining(0),
+  dmistat(DMI_OP_STATUS_SUCCESS),
   _state(TEST_LOGIC_RESET)
 {
 }
 
 void jtag_dtm_t::reset() {
   _state = TEST_LOGIC_RESET;
-  busy_stuck = false;
+  dmistat = DMI_OP_STATUS_SUCCESS;
   rti_remaining = 0;
   dmi = 0;
 }
@@ -84,9 +85,13 @@ void jtag_dtm_t::set_pins(bool tck, bool tms, bool tdi) {
         dr >>= 1;
         dr |= (uint64_t) _tdi << (dr_length-1);
         break;
+      case CAPTURE_IR:
+        // The two least significant bits of the captured IR must be 01.
+        ir_shift = 1;
+        break;
       case SHIFT_IR:
-        ir >>= 1;
-        ir |= _tdi << (ir_length-1);
+        ir_shift >>= 1;
+        ir_shift |= _tdi << (ir_length-1);
         break;
       default:
         break;
@@ -114,7 +119,10 @@ void jtag_dtm_t::set_pins(bool tck, bool tms, bool tdi) {
         update_dr();
         break;
       case SHIFT_IR:
-        _tdo = ir & 1;
+        _tdo = ir_shift & 1;
+        break;
+      case UPDATE_IR:
+        ir = ir_shift;
         break;
       default:
         break;
@@ -138,24 +146,20 @@ void jtag_dtm_t::capture_dr()
       dr_length = 32;
       break;
     case IR_DTMCONTROL:
-      dr = dtmcontrol;
+      dr = set_field(dtmcontrol, DTMCONTROL_DMISTAT, dmistat);
       dr_length = 32;
       break;
     case IR_DBUS:
-      if (rti_remaining > 0 || busy_stuck) {
-        dr = DMI_OP_STATUS_BUSY;
-        busy_stuck = true;
-      } else {
-        dr = dmi;
-      }
+      if (rti_remaining > 0 && dmistat == DMI_OP_STATUS_SUCCESS)
+        dmistat = DMI_OP_STATUS_BUSY;
+      dr = set_field(dmi, DMI_OP, dmistat);
       dr_length = abits + 34;
       break;
     case IR_BYPASS:
-      dr = bypass;
-      dr_length = 1;
-      break;
     default:
-      fprintf(stderr, "Unsupported IR: 0x%x\n", ir);
+      // Unimplemented instructions select BYPASS, which captures 0.
+      dr = 0;
+      dr_length = 1;
       break;
   }
   D(fprintf(stderr, "Capture DR; IR=0x%x, DR=0x%lx (%d bits)\n",
@@ -168,12 +172,10 @@ void jtag_dtm_t::update_dr()
         ir, dr, dr_length));
   if (ir == IR_DTMCONTROL) {
     if (dr & DTMCONTROL_DMIRESET)
-      busy_stuck = false;
+      dmistat = DMI_OP_STATUS_SUCCESS;
     if (dr & DTMCONTROL_DMIHARDRESET)
       reset();
-  } else if (ir == IR_BYPASS) {
-    bypass = dr;
-  } else if (ir == IR_DBUS && !busy_stuck) {
+  } else if (ir == IR_DBUS && dmistat == DMI_OP_STATUS_SUCCESS) {
     unsigned op = get_field(dr, DMI_OP);
     uint32_t data = get_field(dr, DMI_DATA);
     unsigned address = get_field(dr, DMI_ADDRESS);
@@ -192,11 +194,8 @@ void jtag_dtm_t::update_dr()
       success = dm->dmi_write(address, data);
     }
 
-    if (success) {
-      dmi = set_field(dmi, DMI_OP, DMI_OP_STATUS_SUCCESS);
-    } else {
-      dmi = set_field(dmi, DMI_OP, DMI_OP_STATUS_FAILED);
-    }
+    if (!success)
+      dmistat = DMI_OP_STATUS_FAILED;
     D(fprintf(stderr, "dmi=0x%lx\n", dmi));
 
     rti_remaining = op == DMI_OP_NOP ? 0 : required_rti_cycles;

@@ -136,6 +136,8 @@ class debug_module_t : public abstract_device_t
     // Called for every cycle the JTAG TAP spends in Run-Test/Idle.
     void run_test_idle();
 
+    bool harts_parked() const;
+
     // Called when one of the attached harts was reset.
     void proc_reset(unsigned id);
 
@@ -182,6 +184,9 @@ class debug_module_t : public abstract_device_t
 
     /* Return true iff a system bus access is in progress. */
     bool sb_busy() const;
+
+    /* Return false for a System Bus register that sbcs says is not present. */
+    bool sb_register_present(unsigned address) const;
 
     unsigned sb_access_bits();
 

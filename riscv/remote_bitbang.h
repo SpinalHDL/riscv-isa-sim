@@ -2,6 +2,7 @@
 #define REMOTE_BITBANG_H
 
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "jtag_dtm.h"
 
@@ -17,6 +18,8 @@ public:
 
   // Check if any client is connected
   bool is_client_connected() const;
+
+  void wait(int timeout_ms);
 
 private:
   jtag_dtm_t *tap;

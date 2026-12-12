@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
@@ -17,6 +18,10 @@
 #include <cstdio>
 
 #include "remote_bitbang.h"
+
+#ifndef MSG_NOSIGNAL
+#  define MSG_NOSIGNAL 0  // macOS uses SO_NOSIGPIPE instead
+#endif
 
 #if 1
 #  define D(x) x
@@ -92,6 +97,10 @@ void remote_bitbang_t::accept()
     }
   } else {
     fcntl(client_fd, F_SETFL, O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    int nosigpipe = 1;
+    setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(int));
+#endif
   }
 }
 
@@ -136,6 +145,8 @@ void remote_bitbang_t::execute_commands()
         }
         recv_start++;
         total_processed++;
+        if (quit)
+          break;
         if (!in_rti && tap->state() == RUN_TEST_IDLE) {
           entered_rti = true;
           break;
@@ -144,8 +155,22 @@ void remote_bitbang_t::execute_commands()
       }
       unsigned sent = 0;
       while (sent < send_offset) {
-        ssize_t bytes = write(client_fd, send_buf + sent, send_offset);
+        ssize_t bytes = send(client_fd, send_buf + sent, send_offset - sent,
+            MSG_NOSIGNAL);
         if (bytes == -1) {
+          if (errno == EAGAIN || errno == EINTR) {
+            // The client isn't reading yet; wait for room rather than drop replies.
+            struct pollfd fd = {client_fd, POLLOUT, 0};
+            poll(&fd, 1, -1);
+            continue;
+          }
+          if (errno == EPIPE || errno == ECONNRESET) {
+            fprintf(stderr, "remote_bitbang client disconnected: %s\n", strerror(errno));
+            close(client_fd);
+            client_fd = 0;
+            recv_start = recv_end = 0;
+            return;
+          }
           fprintf(stderr, "failed to write to socket: %s (%d)\n", strerror(errno), errno);
           abort();
         }
@@ -153,7 +178,15 @@ void remote_bitbang_t::execute_commands()
       }
     }
 
-    if (total_processed > buf_size || quit || entered_rti) {
+    if (quit) {
+      fprintf(stderr, "Remote Bitbang received 'Q'\n");
+      close(client_fd);
+      client_fd = 0;
+      recv_start = recv_end = 0;
+      break;
+    }
+
+    if (total_processed > buf_size || entered_rti) {
       // Don't go forever, because that could starve the main simulation.
       break;
     }
@@ -164,6 +197,8 @@ void remote_bitbang_t::execute_commands()
     if (recv_end == -1) {
       if (errno == EAGAIN) {
         break;
+      } else if (errno == ECONNRESET) {
+        recv_end = 0;
       } else {
         fprintf(stderr, "remote_bitbang failed to read on socket: %s (%d)\n",
             strerror(errno), errno);
@@ -171,11 +206,7 @@ void remote_bitbang_t::execute_commands()
       }
     }
 
-    if (quit) {
-      fprintf(stderr, "Remote Bitbang received 'Q'\n");
-    }
-
-    if (recv_end == 0 || quit) {
+    if (recv_end == 0) {
       // The remote disconnected.
       fprintf(stderr, "Received nothing. Quitting.\n");
       close(client_fd);
@@ -187,4 +218,15 @@ void remote_bitbang_t::execute_commands()
 
 bool remote_bitbang_t::is_client_connected() const{
     return client_fd > 0;
+}
+
+void remote_bitbang_t::wait(int timeout_ms)
+{
+  if (recv_start < recv_end)
+    return;
+
+  struct pollfd fd = {socket_fd, POLLIN, 0};
+  if (is_client_connected())
+    fd.fd = client_fd;
+  poll(&fd, 1, timeout_ms);
 }
