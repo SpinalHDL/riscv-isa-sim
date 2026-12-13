@@ -117,7 +117,7 @@ void state_t::reset(processor_t* const proc, reg_t max_isa)
 {
   pc = DEFAULT_RSTVEC;
   XPR.reset();
-  FPR.reset();
+  FPR.reset(freg(f32(-1)));
 
   prv = prev_prv = PRV_M;
   v = prev_v = false;
@@ -251,6 +251,13 @@ void processor_t::set_pmp_granularity(reg_t gran)
 
 void processor_t::set_spmp_addr_entry()
 {
+  // The SPMP entries are reached through the indirect CSR interface, which
+  // only exists when Sscsrind/Smcsrind are implemented.  Smpmpdeleg can be
+  // enabled on its own, in which case mireg/sireg are never allocated and
+  // writing mpmpdeleg from the guest dereferences a null pointer.
+  if (!extension_enabled_const(EXT_SSPMP))
+    return;
+
   for (size_t i = 0; i < state.max_pmp; ++i) {
     state.mireg[0]->add_ireg_proxy(0x100+i, std::make_shared<const_csr_t>(this, 0x100+i, 0));
     state.nonvirtual_sireg[0]->add_ireg_proxy(0x100+i, std::make_shared<const_csr_t>(this, 0x100+i, 0));
@@ -317,6 +324,13 @@ reg_t processor_t::select_an_interrupt_with_default_priority(reg_t enabled_inter
   return enabled_interrupts;
 }
 
+void processor_t::count_hpm_event(reg_t event)
+{
+  for (reg_t i = 0; i < N_HPMCOUNTERS; ++i)
+    if (state.mhpmcounter[i] && (state.mevent[i]->read() & MHPMEVENT_EVENT) == event)
+      state.mhpmcounter[i]->count_event();
+}
+
 void processor_t::take_interrupt(reg_t pending_interrupts)
 {
   reg_t s_pending_interrupts = 0;
@@ -359,9 +373,15 @@ void processor_t::take_interrupt(reg_t pending_interrupts)
   }
 
   const bool nmie = !(state.mnstatus && !get_field(state.mnstatus->read(), MNSTATUS_NMIE));
-  if (!state.debug_mode && nmie && enabled_interrupts) {
+  // dcsr.stepie is hard-wired to 0: no interrupts while single stepping
+  if (!state.debug_mode && !state.dcsr->step && nmie && enabled_interrupts) {
     reg_t selected_interrupt = select_an_interrupt_with_default_priority(enabled_interrupts);
-    if (check_triggers_icount) TM.detect_icount_match();
+    if (check_triggers_icount) {
+      // A pending icount trigger fires before the interrupt is taken
+      auto match = TM.detect_icount_match();
+      if (match.has_value())
+        throw triggers::matched_t((triggers::operation_t)0, 0, match->action, false);
+    }
     throw trap_t(((reg_t)1 << (isa.get_max_xlen() - 1)) | ctz(selected_interrupt));
   }
 }
@@ -420,6 +440,15 @@ void processor_t::enter_debug_mode(uint8_t cause, uint8_t extcause)
   state.dpc->write(state.pc);
   state.pc = DEBUG_ROM_ENTRY;
   clear_waiting_for_interrupt();
+}
+
+void processor_t::enter_critical_error_state()
+{
+  state.single_step = state.STEP_NONE;
+  if (state.dcsr->read() & DCSR_CETRIG)
+    enter_debug_mode(DCSR_CAUSE_EXTCAUSE, DCSR_EXTCAUSE_CRITERR);
+  else
+    sim->proc_critical_error(id);
 }
 
 void processor_t::debug_output_log(std::stringstream *s)
@@ -565,24 +594,46 @@ void processor_t::take_trap(trap_t& t, reg_t epc)
     // Handle the trap in M-mode
     const reg_t vector = (state.mtvec->read() & 1) && interrupt ? 4 * bit : 0;
     const reg_t trap_handler_address = (state.mtvec->read() & ~(reg_t)1) + vector;
-    // RNMI sources, the feature isn't very useful, so pick an invalid address.
-    // RNMI exception vector is implementation-defined.  Since we don't model
+    // The RNMI interrupt and exception trap handler addresses are
+    // implementation-defined.  Since we don't model RNMI sources, the
+    // feature isn't very useful, so pick an invalid address for both.
     const reg_t rnmi_trap_handler_address = 0;
     const bool nmie = !(state.mnstatus && !get_field(state.mnstatus->read(), MNSTATUS_NMIE));
 
     reg_t s = state.mstatus->read();
     if ( extension_enabled(EXT_SMDBLTRP)) {
-      if (get_field(s, MSTATUS_MDT) && (!state.mnstatus || !nmie)) {
-        // Critical error - Double trap in M-mode when Smrnmi not implemented or nmie is 0
-        // RNMI is not modeled else double trap in M-mode would trap to
-        // RNMI handler instead of leading to a critical error
+      // A trap with MDT = 1, or one that occurs in M-mode with NMIE = 0, is
+      // unexpected.  Without Smrnmi, or with NMIE = 0, an unexpected trap
+      // enters the critical-error state without changing any other state.
+      const bool unexpected = get_field(s, MSTATUS_MDT) || (state.prv == PRV_M && !nmie);
+      if (unexpected && (!state.mnstatus || !nmie)) {
         state.critical_error = 1;
+        return;
+      }
+      if (unexpected) {
+        // With Smrnmi and NMIE = 1, the unexpected trap goes to the RNMI
+        // handler: mnepc and mncause get the values mepc and mcause would
+        // have, mnstatus records M-mode and clears NMIE, and mstatus, mepc,
+        // mcause and mtval are left alone
+        state.pc = rnmi_trap_handler_address;
+        state.mnepc->write(epc);
+        state.mncause->write(supv_double_trap ? CAUSE_DOUBLE_TRAP : t.cause());
+        reg_t ns = state.mnstatus->read();
+        ns = set_field(ns, MNSTATUS_MNPP, PRV_M);
+        ns = set_field(ns, MNSTATUS_MNPV, 0);
+        ns = set_field(ns, MNSTATUS_MNPELP, state.elp);
+        state.elp = elp_t::NO_LP_EXPECTED;
+        state.mnstatus->write(ns);
+        state.mnstatus->clear_nmie();
+        set_privilege(PRV_M, false);
         return;
       }
       s = set_field(s, MSTATUS_MDT, 1);
     }
 
-    state.pc = !nmie ? rnmi_trap_handler_address : trap_handler_address;
+    // The RNMI exception vector is for exceptions in M-mode with NMIE = 0,
+    // which with Smdbltrp are unexpected traps (above)
+    state.pc = !nmie && state.prv == PRV_M ? rnmi_trap_handler_address : trap_handler_address;
     state.mepc->write(epc);
     state.mcause->write(supv_double_trap ? CAUSE_DOUBLE_TRAP : t.cause());
     state.mtval->write(tval);
@@ -643,7 +694,7 @@ void processor_t::check_if_lpad_required()
 reg_t processor_t::set_lpad_expected(reg_t pc)
 {
   auto p = this;
-  if (ZICFILP_xLPE(state.v, state.prv))
+  if (ZICFILP_xLPE(state.v, state.prv) && !state.debug_mode)
     state.elp = elp_t::LP_EXPECTED;
   return pc;
 }
@@ -726,10 +777,7 @@ const insn_desc_t insn_desc_t::illegal_instruction = {
 
 reg_t illegal_instruction(processor_t UNUSED *p, insn_t insn, reg_t UNUSED pc)
 {
-  // The illegal instruction can be longer than ILEN bits, where the tval will
-  // contain the first ILEN bits of the faulting instruction. We hard-code the
-  // ILEN to 32 bits since all official instructions have at most 32 bits.
-  throw trap_illegal_instruction(insn.bits() & 0xffffffffULL);
+  throw trap_illegal_instruction(insn.bits());
 }
 
 reg_t processor_t::throw_instruction_address_misaligned(reg_t pc)
@@ -758,13 +806,16 @@ void processor_t::register_insn(insn_desc_t desc, std::vector<insn_desc_t>& pool
 void processor_t::build_opcode_map()
 {
   bool rve = extension_enabled('E');
-  bool zca = extension_enabled(EXT_ZCA);
   const size_t N = std::size(opcode_map);
+
+  ibytes = 4;
 
   auto build_one = [&](const insn_desc_t& desc) {
     auto func = desc.func(xlen, rve, log_commits_enabled);
-    if (!zca && insn_length(desc.match) % 4)
+    if (INSN_LENGTH(desc.match) % (ialign() / 8))
       func = &::illegal_instruction;
+    else
+      ibytes = std::max(ibytes, INSN_LENGTH(desc.match));
 
     auto stride = std::min(N, size_t(1) << ctz(~desc.mask));
     for (size_t i = desc.match & (stride - 1); i < N; i += stride) {

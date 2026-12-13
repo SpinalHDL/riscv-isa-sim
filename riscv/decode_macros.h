@@ -45,12 +45,14 @@
 
 /* the value parameter needs to be evaluated before writing to the registers */
 #define WRITE_REG_PAIR(reg, value) \
-  if (reg != 0) { \
+  do { \
     require((reg) % 2 == 0); \
     uint64_t val = (value); \
-    WRITE_REG(reg, sext32(val)); \
-    WRITE_REG((reg) + 1, (sreg_t(val)) >> 32); \
-  }
+    if (reg != 0) { \
+      WRITE_REG(reg, sext32(val)); \
+      WRITE_REG((reg) + 1, (sreg_t(val)) >> 32); \
+    } \
+  } while (0)
 
 // RVP macros
 #define WRITE_P_REG_PAIR(reg, value) \
@@ -137,7 +139,7 @@ do { \
     WRITE_FRD(value); \
   } \
 } while (0)
-#define WRITE_FRD_BF WRITE_FRD_H
+#define WRITE_FRD_BF(val) WRITE_FRD_H(f16(val))
 #define WRITE_FRD_F(value) \
 do { \
   if (p->extension_enabled(EXT_ZFINX)) \
@@ -214,7 +216,7 @@ static inline bool is_aligned(const unsigned val, const unsigned pos)
     } \
   } while (0);
 
-#define raise_fp_exceptions(flags) do { if (flags) STATE.fflags->write(STATE.fflags->read() | (flags)); } while (0);
+#define raise_fp_exceptions(flags) STATE.fflags->write(STATE.fflags->read() | (flags))
 #define set_fp_exceptions \
   do { \
     raise_fp_exceptions(softfloat_exceptionFlags); \
@@ -236,17 +238,22 @@ static inline bool is_aligned(const unsigned val, const unsigned pos)
        npc = sext_xlen(x); \
      } while (0)
 
-#define set_pc_and_serialize(x) \
+#define set_special_pc(x, special) \
   do { reg_t __npc = (x) & p->pc_alignment_mask(); \
-       npc = PC_SERIALIZE_AFTER; \
+       npc = (special); \
        STATE.pc = __npc; \
      } while (0)
+
+#define set_pc_and_serialize(x) set_special_pc(x, PC_SERIALIZE_AFTER)
+
+#define yield_hart() set_special_pc(npc, PC_YIELD)
 
 #define serialize() set_pc_and_serialize(npc)
 
 /* Sentinel PC values to serialize simulator pipeline */
 #define PC_SERIALIZE_BEFORE 3
 #define PC_SERIALIZE_AFTER 5
+#define PC_YIELD 7
 #define invalid_pc(pc) ((pc) & 1)
 
 /* Convenience wrappers to simplify softfloat code sequences */
@@ -264,10 +271,12 @@ inline float32_t f32(uint32_t v) { return { v }; }
 inline float64_t f64(uint64_t v) { return { v }; }
 inline float16_t f16(freg_t r) { return f16(unboxF16(r)); }
 inline bfloat16_t bf16(freg_t r) { return bf16(unboxBF16(r)); }
+inline bfloat16_t bf16(float16_t r) { return { .v = r.v }; }
+inline float16_t f16(bfloat16_t r) { return { .v = r.v }; }
 inline float32_t f32(freg_t r) { return f32(unboxF32(r)); }
 inline float64_t f64(freg_t r) { return f64(unboxF64(r)); }
 inline float128_t f128(freg_t r) { return r; }
-inline float16_t f16(freg_t r, reg_t altfmt) { return altfmt ? bf16(r) : f16(r); }
+inline float16_t f16(freg_t r, reg_t altfmt) { return altfmt ? f16(bf16(r)) : f16(r); }
 inline float32_t f32(freg_t r, UNUSED reg_t altfmt) { return f32(r); }
 inline float64_t f64(freg_t r, UNUSED reg_t altfmt) { return f64(r); }
 inline freg_t freg(float16_t f) { return { ((uint64_t)-1 << 16) | f.v, (uint64_t)-1 }; }
@@ -312,11 +321,6 @@ inline freg_t f128_negate(freg_t a)
   /* permissions check occurs in get_csr */ \
   (which); })
 
-/* For debug only. This will fail if the native machine's float types are not IEEE */
-inline float to_f(float32_t f) { float r; memcpy(&r, &f, sizeof(r)); return r; }
-inline double to_f(float64_t f) { double r; memcpy(&r, &f, sizeof(r)); return r; }
-inline long double to_f(float128_t f) { long double r; memcpy(&r, &f, sizeof(r)); return r; }
-
 // Vector macros
 #define e8 8      // 8b elements
 #define e16 16    // 16b elements
@@ -329,24 +333,6 @@ inline long double to_f(float128_t f) { long double r; memcpy(&r, &f, sizeof(r))
 
 #define vsext(x, sew) (((sreg_t)(x) << (64 - sew)) >> (64 - sew))
 #define vzext(x, sew) (((reg_t)(x) << (64 - sew)) >> (64 - sew))
-
-#define DEBUG_RVV 0
-
-#if DEBUG_RVV
-#define DEBUG_RVV_FP_VV \
-  printf("vfp(%lu) vd=%f vs1=%f vs2=%f\n", i, to_f(vd), to_f(vs1), to_f(vs2));
-#define DEBUG_RVV_FP_VF \
-  printf("vfp(%lu) vd=%f vs1=%f vs2=%f\n", i, to_f(vd), to_f(rs1), to_f(vs2));
-#define DEBUG_RVV_FMA_VV \
-  printf("vfma(%lu) vd=%f vs1=%f vs2=%f vd_old=%f\n", i, to_f(vd), to_f(vs1), to_f(vs2), to_f(vd_old));
-#define DEBUG_RVV_FMA_VF \
-  printf("vfma(%lu) vd=%f vs1=%f vs2=%f vd_old=%f\n", i, to_f(vd), to_f(rs1), to_f(vs2), to_f(vd_old));
-#else
-#define DEBUG_RVV_FP_VV (void) 0
-#define DEBUG_RVV_FP_VF (void) 0
-#define DEBUG_RVV_FMA_VV (void) 0
-#define DEBUG_RVV_FMA_VF (void) 0
-#endif
 
 #define DECLARE_XENVCFG_VARS(field) \
   reg_t m##field = get_field(STATE.menvcfg->read(), MENVCFG_##field); \

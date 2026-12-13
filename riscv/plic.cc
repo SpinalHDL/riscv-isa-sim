@@ -319,7 +319,6 @@ void plic_t::set_interrupt_level(uint32_t id, int lvl)
       } else {
         c->pending[id_word] &= ~id_mask;
         c->pending_priority[id] = 0;
-        c->claimed[id_word] &= ~id_mask;
       }
       context_update(c);
       break;
@@ -431,8 +430,10 @@ plic_t* plic_parse_from_fdt(const void* fdt, const sim_t* sim, reg_t* base, cons
   uint32_t plic_ndev;
   if (fdt_parse_plic(fdt, base, &plic_ndev, "riscv,plic0") == 0 ||
       fdt_parse_plic(fdt, base, &plic_ndev, "sifive,plic-1.0.0") == 0) {
-    if (plic_ndev >= PLIC_MAX_DEVICES)
-      return nullptr;
+    if (plic_ndev >= PLIC_MAX_DEVICES) {
+      fprintf(stderr, "PLIC riscv,ndev must be less than %d (got %u)\n", PLIC_MAX_DEVICES, plic_ndev);
+      exit(1);
+    }
     return new plic_t(sim, plic_ndev);
   }
 

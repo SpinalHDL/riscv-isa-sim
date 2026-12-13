@@ -34,6 +34,11 @@ void vectorUnit_t::vectorUnit_t::reset()
 
 void vectorUnit_t::msetmtype(reg_t newMType, reg_t newVType)
 {
+  // Validate the incoming vtype and use its SEW to derive the matrix LMUL.
+  set_vl(0, 1, 0, newVType);
+  if (vill)
+    return;
+
   reg_t twiden = widen = (1 << extract64(newMType, 0, 2)) >> 1;
 
   if (twiden) {
@@ -47,7 +52,15 @@ void vectorUnit_t::msetmtype(reg_t newMType, reg_t newVType)
 
   set_vl(0, 1, 0, newVType);
 
-  if (twiden * vsew > ELEN)
+  if (!(twiden == 0) &&
+      !(twiden == 1 && vsew == 8 && p->extension_enabled(EXT_ZVT8E)) &&
+      !(twiden == 1 && vsew == 16 && p->extension_enabled(EXT_ZVT16E)) &&
+      !(twiden == 1 && vsew == 32) &&
+      !(twiden == 1 && vsew == 64 && p->extension_enabled(EXT_ZVT64E)) &&
+      !(twiden == 2 && vsew == 16 && p->extension_enabled(EXT_ZVTFP16FMM)) &&
+      !(twiden == 2 && vsew == 16 && p->extension_enabled(EXT_ZVTBF16FMM)) &&
+      !(twiden == 4 && vsew == 8 && p->extension_enabled(EXT_ZVTI8I32MM)) &&
+      !(twiden == 4 && vsew == 8 && p->extension_enabled(EXT_ZVTOFP8FMM)))
     set_vl(0, 1, 0, reg_t(-1));
 
   widen = vill ? 0 : twiden;
@@ -58,7 +71,7 @@ void vectorUnit_t::msetmtype(reg_t newMType, reg_t newVType)
 reg_t vectorUnit_t::read_mtype() const
 {
   return
-    widen |
+    (widen ? log2(widen) + 1 : 0) |
     (tk << 5) |
     (tm << 10);
 }

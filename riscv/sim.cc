@@ -10,6 +10,7 @@
 #include "platform.h"
 #include "libfdt.h"
 #include "socketif.h"
+#include <algorithm>
 #include <fstream>
 #include <map>
 #include <iostream>
@@ -46,7 +47,7 @@ sim_t::sim_t(const cfg_t *cfg, bool halted,
              const std::vector<device_factory_sargs_t>& plugin_device_factories,
              const bool dtb_discovery,
              const std::vector<std::string>& args,
-             const debug_module_config_t &dm_config,
+             const std::optional<debug_module_config_t> &dm_config,
              const char *log_path,
              bool dtb_enabled, const char *dtb_file,
              bool socket_enabled,
@@ -67,13 +68,15 @@ sim_t::sim_t(const cfg_t *cfg, bool halted,
     histogram_enabled(false),
     log(false),
     remote_bitbang(NULL),
-    debug_module(this, dm_config)
+    debug_module(dm_config ? std::optional<debug_module_t>(std::in_place, this, *dm_config) : std::nullopt)
 {
   signal(SIGINT, &handle_signal);
 
   sout_.rdbuf(std::cerr.rdbuf()); // debug output goes to stderr by default
 
-  bus.add_device(DEBUG_START, &debug_module);
+  if (debug_module) {
+    bus.add_device(DEBUG_START, &debug_module.value());
+  }
 
   socketif = NULL;
 #ifdef HAVE_BOOST_ASIO
@@ -162,7 +165,10 @@ sim_t::sim_t(const cfg_t *cfg, bool halted,
     dtb = dts_to_dtb(dts);
   }
 
-  int fdt_code = fdt_check_header(dtb.c_str());
+  // fdt_check_header() cannot see the buffer length, so check that the whole blob is present
+  int fdt_code = dtb.size() < sizeof(struct fdt_header) ? -FDT_ERR_TRUNCATED : fdt_check_header(dtb.c_str());
+  if (!fdt_code && fdt_totalsize(dtb.c_str()) > dtb.size())
+    fdt_code = -FDT_ERR_TRUNCATED;
   if (fdt_code) {
     std::cerr << "Failed to read DTB from ";
     if (!dtb_file) {
@@ -181,8 +187,10 @@ sim_t::sim_t(const cfg_t *cfg, bool halted,
   size_t cpu_idx = 0;
   cpu_offset = fdt_get_offset(fdt, "/cpus");
   cpu_map_offset = fdt_get_offset(fdt, "/cpus/cpu-map");
-  if (cpu_offset < 0)
-    return;
+  if (cpu_offset < 0) {
+    std::cerr << "DTB has no /cpus node\n";
+    exit(1);
+  }
 
   for (cpu_offset = fdt_get_first_subnode(fdt, cpu_offset); cpu_offset >= 0;
        cpu_offset = fdt_get_next_subnode(fdt, cpu_offset)) {
@@ -211,6 +219,14 @@ sim_t::sim_t(const cfg_t *cfg, bool halted,
       exit(1);
     }
 
+    // the debug module and other per-hart state are sized from cfg->hartids
+    if (std::find(cfg->hartids.begin(), cfg->hartids.end(), hartid) == cfg->hartids.end() ||
+        harts.count(hartid)) {
+      std::cerr << "core (" << cpu_idx << ") has hart ID " << hartid
+                << ", which is repeated or not one of the hart IDs given by -p or --hartids\n";
+      exit(1);
+    }
+
     procs.push_back(new processor_t(isa_str, cfg->priv,
                                     cfg, this, hartid, halted,
                                     log_file.get(), sout_));
@@ -231,14 +247,15 @@ sim_t::sim_t(const cfg_t *cfg, bool halted,
     rc = fdt_parse_mmu_type(fdt, cpu_offset, &mmu_type);
     procs[cpu_idx]->set_max_vaddr_bits(0);
     if (rc == 0) {
+      unsigned vaddr_bits = 0;
       if (strncmp(mmu_type, "riscv,sv32", strlen("riscv,sv32")) == 0) {
-        procs[cpu_idx]->set_max_vaddr_bits(32);
+        vaddr_bits = 32;
       } else if (strncmp(mmu_type, "riscv,sv39", strlen("riscv,sv39")) == 0) {
-        procs[cpu_idx]->set_max_vaddr_bits(39);
+        vaddr_bits = 39;
       } else if (strncmp(mmu_type, "riscv,sv48", strlen("riscv,sv48")) == 0) {
-        procs[cpu_idx]->set_max_vaddr_bits(48);
+        vaddr_bits = 48;
       } else if (strncmp(mmu_type, "riscv,sv57", strlen("riscv,sv57")) == 0) {
-        procs[cpu_idx]->set_max_vaddr_bits(57);
+        vaddr_bits = 57;
       } else if (strncmp(mmu_type, "riscv,sbare", strlen("riscv,sbare")) == 0) {
         // has been set in the beginning
       } else {
@@ -248,11 +265,24 @@ sim_t::sim_t(const cfg_t *cfg, bool halted,
                   << mmu_type << ").\n";
         exit(1);
       }
+      unsigned xlen = procs[cpu_idx]->get_isa().get_max_xlen();
+      if (vaddr_bits && (vaddr_bits == 32) != (xlen == 32)) {
+        std::cerr << "core (" << cpu_idx << ") has an 'mmu-type' (" << mmu_type
+                  << ") that is not valid for RV" << xlen << ".\n";
+        exit(1);
+      }
+      procs[cpu_idx]->set_max_vaddr_bits(vaddr_bits);
     }
 
     procs[cpu_idx]->reset();
 
     cpu_idx++;
+  }
+
+  if (cpu_idx != cfg->nprocs()) {
+    std::cerr << "DTB has " << cpu_idx << " CPUs, but -p or --hartids gave "
+              << cfg->nprocs() << "\n";
+    exit(1);
   }
 
   // parse IMSICs & create MMIO portions
@@ -310,7 +340,6 @@ sim_t::sim_t(const cfg_t *cfg, bool halted,
     reg_t device_base = 0;
     abstract_device_t* device = factory->parse_from_fdt(fdt, this, &device_base, sargs);
     if (device) {
-      assert(device_base);
       std::shared_ptr<abstract_device_t> dev_ptr(device);
       add_device(device_base, dev_ptr);
 
@@ -367,6 +396,8 @@ void sim_t::step(size_t n)
   {
     steps = std::min(n - i, INTERLEAVE - current_step);
     procs[current_proc]->step(steps);
+    if (should_exit())
+      return;
 
     current_step += steps;
     if (current_step == INTERLEAVE)
@@ -423,7 +454,7 @@ void sim_t::set_procs_debug(bool value)
 
 bool sim_t::is_debug_module_access(reg_t paddr, size_t len)
 {
-  return bus.find_device(paddr, len).second == &debug_module;
+  return debug_module && bus.find_device(paddr, len).second == &debug_module.value();
 }
 
 bool sim_t::mmio_load(reg_t paddr, size_t len, uint8_t* bytes)
@@ -455,8 +486,8 @@ void sim_t::set_rom()
       0x0182b283u,                              // ld     t0,24(t0)
     0x28067,                                    // jr     t0
     0,
-    (uint32_t) (start_pc & 0xffffffff),
-    (uint32_t) (start_pc >> 32)
+    uint32_t(start_pc),
+    uint32_t(start_pc >> 32)
   };
   if (get_target_endianness() == endianness_big) {
     int i;
@@ -483,6 +514,15 @@ void sim_t::set_rom()
 
   std::shared_ptr<rom_device_t> boot_rom(new rom_device_t(rom));
   add_device(DEFAULT_RSTVEC, boot_rom);
+}
+
+void sim_t::set_pc_to_entry_point()
+{
+  for (auto& pair : harts) {
+    if (!cfg->start_pc.get(pair.first).has_value()) {
+      pair.second->get_state()->pc = get_entry_point();
+    }
+  }
 }
 
 char* sim_t::addr_to_mem(reg_t paddr) {
@@ -513,6 +553,8 @@ void sim_t::reset()
 {
   if (dtb_enabled)
     set_rom();
+  else
+    set_pc_to_entry_point();
 }
 
 void sim_t::idle()
@@ -527,7 +569,8 @@ void sim_t::idle()
       if (*instruction_limit < INTERLEAVE) {
         // Final step.
         step(*instruction_limit);
-        htif_exit(0);
+        if (!should_exit())
+          htif_exit(0);
         *instruction_limit = 0;
         return;
       }
@@ -536,8 +579,13 @@ void sim_t::idle()
     step(INTERLEAVE);
   }
 
-  if (remote_bitbang)
+  if (remote_bitbang) {
     remote_bitbang->tick();
+    if (!debug && !instruction_limit && debug_module && debug_module->harts_parked()) {
+      remote_bitbang->wait(RBB_PARKED_WAIT_MS);
+      remote_bitbang->tick();
+    }
+  }
 }
 
 void sim_t::read_chunk(addr_t taddr, size_t len, void* dst)
@@ -560,9 +608,17 @@ endianness_t sim_t::get_target_endianness() const
   return debug_mmu->is_target_big_endian()? endianness_big : endianness_little;
 }
 
+void sim_t::proc_critical_error(unsigned id)
+{
+  fprintf(stderr, "hart %u: critical error\n", id);
+  htif_exit(3); // HTIF encodes failure status 1 as (1 << 1) | 1.
+}
+
 void sim_t::proc_reset(unsigned id)
 {
-  debug_module.proc_reset(id);
+  if (debug_module) {
+    debug_module->proc_reset(id);
+  }
   if (harts.count(id)) {
     if (auto pc = cfg->start_pc.get(id)) {
       harts[id]->get_state()->pc = *pc;

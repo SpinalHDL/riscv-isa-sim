@@ -51,7 +51,7 @@ namespace {
 
     int entry_cells = addr_cells + size_cells;
     int entry_size = entry_cells * sizeof(fdt32_t);
-    if ((len % entry_size) != 0) {
+    if (len < entry_size || (len % entry_size) != 0) {
       fprintf(stderr, "DTB node '%s' has malformed 'reg'\n", node_name);
       return false;
     }
@@ -128,6 +128,13 @@ void discover_memory_from_dtb(const void* fdt,
 
     uint64_t base = 0, size = 0;
     if (!parse_reg_property(fdt, offset, node_name, base, size)) {
+      exit(1);
+    }
+
+    if (!mem_cfg_t::check_if_supported(base, size)) {
+      fprintf(stderr, "DTB memory node '%s' has an unsupported region {base = 0x%" PRIx64
+              ", size = 0x%" PRIx64 "}: both must be multiples of 4 KiB, and size nonzero\n",
+              node_name, base, size);
       exit(1);
     }
 
