@@ -161,7 +161,7 @@ public:
   uint64_t shamth() { return x(20, 4); }
   uint64_t shamtb() { return x(20, 3); }
 
-  uint64_t b_imm5() { return (x(20, 5) == 0) ? -1ul : x(20, 5); }
+  uint64_t b_imm5() { return (x(20, 5) == 0) ? UINT64_MAX : x(20, 5); }
 
   uint64_t zcmp_regmask() {
     unsigned mask = 0;

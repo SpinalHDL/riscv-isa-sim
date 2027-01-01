@@ -3,7 +3,9 @@
 #include "extension.h"
 #include <string>
 #include <map>
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 
 static std::map<std::string, std::function<extension_t*()>>& extensions()
 {
@@ -18,6 +20,12 @@ void register_extension(const char* name, std::function<extension_t*()> f)
 
 std::function<extension_t*()> find_extension(const char* name)
 {
+#ifdef _WIN32
+  if (!extensions().count(name)) {
+    fprintf(stderr, "couldn't find extension '%s', shared library extensions aren't supported on Windows\n", name);
+    exit(-1);
+  }
+#else
   if (!extensions().count(name)) {
     // try to find extension xyz by loading libxyz.so
     std::string libname = std::string("lib") + name + ".so";
@@ -41,6 +49,7 @@ std::function<extension_t*()> find_extension(const char* name)
       exit(-1);
     }
   }
+#endif
 
   return extensions()[name];
 }

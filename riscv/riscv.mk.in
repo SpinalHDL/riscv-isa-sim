@@ -1863,6 +1863,27 @@ insn_list.h: $(src_dir)/riscv/riscv.mk.in
 	done > $@.tmp
 	mv $@.tmp $@
 
+# On Windows, only the processor model is supported (this is what RVLS needs),
+# not the simulator around it, which relies on sockets, termios, fork and mmap.
+ifeq ($(OS),Windows_NT)
+riscv_subproject_deps := $(filter-out fesvr, $(riscv_subproject_deps))
+riscv_install_shared_lib =
+riscv_srcs := $(filter-out \
+	dts.cc \
+	sim.cc \
+	interactive.cc \
+	dtb_discovery.cc \
+	clint.cc \
+	plic.cc \
+	aplic.cc \
+	ns16550.cc \
+	debug_module.cc \
+	remote_bitbang.cc \
+	jtag_dtm.cc \
+	socketif.cc \
+	, $(riscv_srcs))
+endif
+
 $(riscv_gen_srcs): %.cc: insns/%.h insn_template.cc
 	sed 's/NAME/$(subst .cc,,$@)/' $(src_dir)/riscv/insn_template.cc | sed 's/OPCODE/$(call get_opcode,$(src_dir)/riscv/encoding.h,$(subst .cc,,$@))/' > $@
 

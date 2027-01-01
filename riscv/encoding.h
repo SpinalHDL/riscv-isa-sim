@@ -14,7 +14,12 @@
 #define _RISCV_UL(x)  x
 #define _RISCV_ULL(x) x
 #else
+#ifdef _WIN32
+// unsigned long is 32 bits there, which would make ~MASK clear the upper half of the 64 bits registers
+#define _RISCV_UL(x)  x##ULL
+#else
 #define _RISCV_UL(x)  x##UL
+#endif
 #define _RISCV_ULL(x) x##ULL
 #endif
 

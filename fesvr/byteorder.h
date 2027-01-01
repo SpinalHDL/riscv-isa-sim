@@ -4,7 +4,9 @@
 #define _RISCV_BYTEORDER_H
 
 #include <stdint.h>
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 
 static inline uint8_t swap(uint8_t n) { return n; }
 static inline uint16_t swap(uint16_t n) { return (n >> 8) | (n << 8); }
@@ -22,7 +24,11 @@ static inline uint128_t swap(uint128_t n) { return (uint128_t(swap(uint64_t(n)))
 static inline int128_t swap(int128_t n) { return int128_t(swap(uint128_t(n))); }
 #endif
 
+#ifdef _WIN32
+static inline bool is_be() { return false; }
+#else
 static inline bool is_be() { return htonl(1) == 1; }
+#endif
 template<typename T> static inline T from_be(T n) { return is_be() ? n : swap(n); }
 template<typename T> static inline T to_be(T n) { return from_be(n); }
 template<typename T> static inline T from_le(T n) { return is_be() ? swap(n) : n; }

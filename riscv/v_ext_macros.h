@@ -304,7 +304,7 @@ static inline bool is_overlapped_widen(const int astart, int asize,
 
 #define INT_ROUNDING(result, xrm, gb) \
   do { \
-    const uint64_t lsb = 1UL << (gb); \
+    const uint64_t lsb = UINT64_C(1) << (gb); \
     const uint64_t lsb_half = lsb >> 1; \
     switch (xrm) { \
       case VRM::RNU: \
