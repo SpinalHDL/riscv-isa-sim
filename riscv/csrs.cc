@@ -1010,6 +1010,15 @@ reg_t mip_csr_t::write_mask() const noexcept {
          (MIP_SEIP | MIP_SSIP | MIP_STIP | MIP_LCOFIP | vssip_int);
 }
 
+// Interrupts which are always delegated to HS-mode. SGEI only exists when guest
+// external interrupts are implemented (GEILEN != 0), which requires Ssaia here,
+// as hgeie and hgeip are read-only zero without it.
+static reg_t hypervisor_interrupts(processor_t* const proc) noexcept {
+  if (!proc->extension_enabled('H')) return 0;
+  const bool has_sgei = proc->extension_enabled_const(EXT_SSAIA) && proc->geilen != 0;
+  return MIP_VS_MASK | (has_sgei ? MIP_SGEIP : 0);
+}
+
 mie_csr_t::mie_csr_t(processor_t* const proc, const reg_t addr):
   mip_or_mie_csr_t(proc, addr) {
 }
@@ -1017,7 +1026,7 @@ mie_csr_t::mie_csr_t(processor_t* const proc, const reg_t addr):
 reg_t mie_csr_t::write_mask() const noexcept {
   const reg_t supervisor_ints = proc->extension_enabled('S') ? MIP_SSIP | MIP_STIP | MIP_SEIP : 0;
   const reg_t lscof_int = proc->extension_enabled(EXT_SSCOFPMF) ? MIP_LCOFIP : 0;
-  const reg_t hypervisor_ints = proc->extension_enabled('H') ? MIP_HS_MASK : 0;
+  const reg_t hypervisor_ints = hypervisor_interrupts(proc);
   const reg_t coprocessor_ints = (reg_t)proc->any_custom_extensions() << IRQ_COP;
   const reg_t delegable_ints = supervisor_ints | coprocessor_ints | lscof_int;
   const reg_t all_ints = delegable_ints | hypervisor_ints | MIP_MSIP | MIP_MTIP | MIP_MEIP;
@@ -1118,11 +1127,9 @@ mideleg_csr_t::mideleg_csr_t(processor_t* const proc, const reg_t addr):
 }
 
 reg_t mideleg_csr_t::read() const noexcept {
-  reg_t val = basic_csr_t::read();
-  if (proc->extension_enabled('H')) return val | MIDELEG_FORCED_MASK;
-  // No need to clear MIDELEG_FORCED_MASK because those bits can never
-  // get set in val.
-  return val;
+  // The forced bits can never get set in the stored value, so there is no need
+  // to clear them when they are not implemented.
+  return basic_csr_t::read() | hypervisor_interrupts(proc);
 }
 
 void mideleg_csr_t::verify_permissions(insn_t insn, bool write) const {
